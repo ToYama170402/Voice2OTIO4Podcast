@@ -23,6 +23,13 @@ dev = [
   "hypothesis>=6.100",
 ]
 sensevoice = ["av>=14", "numpy>=1.24", "sherpa-onnx>=2.0.1", "soundfile>=0.12.1"]
+cohere = [
+  "transformers>=5.27",
+  "torch",
+  "torchaudio",
+  "soundfile>=0.12.1",
+  "soxr",
+]
 
 [project.scripts]
 podcast-preprocessor = "podcastpreprocessor.cli:main"
@@ -133,6 +140,10 @@ module = [
   "faster_whisper.*",
   "opentimelineio",
   "opentimelineio.*",
+  "transformers",
+  "transformers.*",
+  "torch",
+  "torch.*",
 ]
 ignore_missing_imports = true
 follow_imports = "skip"

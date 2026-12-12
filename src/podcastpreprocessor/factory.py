@@ -1,5 +1,6 @@
 """Factories for selecting a transcription backend."""
 
+from .cohere import DEFAULT_MODEL_ID, CohereConfig, CohereTranscriber
 from .sensevoice import SenseVoiceTranscriber
 from .transcriber import FasterWhisperTranscriber, Transcriber
 
@@ -31,6 +32,8 @@ def build_transcriber(
     sensevoice_audio_cache_dir: str | None = None,
     sensevoice_transcript_cache_dir: str | None = None,
     cpu_threads: int = 0,
+    cohere_model: str | None = None,
+    cohere_mode: str = "verbatim",
 ) -> Transcriber:
     if backend == "faster-whisper":
         return FasterWhisperTranscriber(model, device, compute_type, cpu_threads)
@@ -55,5 +58,13 @@ def build_transcriber(
             vad_max_speech_duration=sensevoice_vad_max_speech_s,
             audio_cache_dir=sensevoice_audio_cache_dir,
             transcript_cache_dir=sensevoice_transcript_cache_dir,
+        )
+    if backend == "cohere":
+        return CohereTranscriber(
+            CohereConfig(
+                model_id=cohere_model or DEFAULT_MODEL_ID,
+                language=language,
+                transcript_mode=cohere_mode,
+            )
         )
     raise ValueError(f"unsupported transcription backend: {backend}")

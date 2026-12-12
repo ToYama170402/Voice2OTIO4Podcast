@@ -97,7 +97,7 @@ def build_parser() -> argparse.ArgumentParser:
     common = parser.add_argument_group("共通のオプション")
     common.add_argument(
         "--backend",
-        choices=("faster-whisper", "sensevoice"),
+        choices=("faster-whisper", "sensevoice", "cohere"),
         default="faster-whisper",
         help="文字起こしのバックエンド（既定: faster-whisper）",
     )
@@ -259,6 +259,21 @@ def build_parser() -> argparse.ArgumentParser:
         help="エネルギーVADのしきい値（最大フレームに対するdB、既定: -40）",
     )
 
+    cohere = parser.add_argument_group("Cohere Transcribe のオプション")
+    cohere.add_argument(
+        "--cohere-model",
+        default=None,
+        help="Cohere TranscribeのモデルID"
+        "（既定: CohereLabs/cohere-transcribe-2.0-nano）",
+    )
+    cohere.add_argument(
+        "--cohere-mode",
+        choices=("verbatim", "clean"),
+        default="verbatim",
+        help="文字起こしモード。verbatimはフィラーや言い直しを残し、"
+        "cleanは取り除きます（既定: verbatim）",
+    )
+
     cache = parser.add_argument_group("キャッシュのオプション")
     cache.add_argument(
         "--cache-dir",
@@ -302,6 +317,10 @@ def main(argv: list[str] | None = None) -> int:
             "sensevoice_vad_min_speech_s": args.sensevoice_vad_min_speech_s,
             "sensevoice_vad_max_speech_s": args.sensevoice_vad_max_speech_s,
         }
+        if args.backend == "cohere":
+            # Only for this backend, so existing cache keys stay valid.
+            settings["cohere_model"] = args.cohere_model
+            settings["cohere_mode"] = args.cohere_mode
         cache_dir = None
         if not args.no_cache:
             cache_dir = Path(args.cache_dir) if args.cache_dir else default_cache_dir()
@@ -336,6 +355,8 @@ def main(argv: list[str] | None = None) -> int:
                     str(cache_dir) if cache_dir is not None else None
                 ),
                 cpu_threads=args.cpu_threads,
+                cohere_model=args.cohere_model,
+                cohere_mode=args.cohere_mode,
             )
 
         def _on_cache_hit(audio_path: str) -> None:

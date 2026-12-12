@@ -44,6 +44,13 @@ uv sync --extra sensevoice
 uv run podcast-preprocessor speaker_a.wav podcast.otio --backend sensevoice
 ```
 
+Cohere Transcribe 2バックエンド（フィラーを文字起こしに残すverbatimモードが既定）も同様です。
+
+```bash
+uv sync --extra cohere
+uv run podcast-preprocessor speaker_a.wav podcast.otio --backend cohere
+```
+
 オプションの一覧は `uv run podcast-preprocessor --help` で確認できます。詳しい使い方は [docs/usage.md](docs/usage.md) を参照してください。
 
 ## 出力の構成
@@ -69,12 +76,12 @@ uv run podcast-preprocessor speaker_a.wav podcast.otio --backend sensevoice
 
 ## バックエンドの選び方
 
-| | faster-whisper（既定） | SenseVoice |
-| --- | --- | --- |
-| 特徴 | 精度を調整しやすい。GPU対応 | 高速で軽量。日本語に強い |
-| フィラー | 文字起こしに残る | 文字起こしから落ちる（`--acoustic-fillers` の併用がおすすめ） |
-| 追加依存 | なし | `uv sync --extra sensevoice` |
-| 向いている用途 | 迷ったらこちら | 長時間の音声を速く処理したいとき |
+| | faster-whisper（既定） | SenseVoice | Cohere Transcribe 2 |
+| --- | --- | --- | --- |
+| 特徴 | 精度を調整しやすい。GPU対応 | 高速で軽量。日本語に強い | 精度が高く、トークン単位の時刻付き |
+| フィラー | 文字起こしに残る | 文字起こしから落ちる（`--acoustic-fillers` の併用がおすすめ） | verbatimモードで残る（既定） |
+| 追加依存 | なし | `uv sync --extra sensevoice` | `uv sync --extra cohere` |
+| 向いている用途 | 迷ったらこちら | 長時間の音声を速く処理したいとき | フィラーを正確に切りたいとき |
 
 ## 主な機能
 
