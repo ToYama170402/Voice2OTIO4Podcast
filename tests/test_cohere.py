@@ -94,6 +94,46 @@ def test_transcriber_handles_no_tokens() -> None:
     assert results[0][3] is None
 
 
+def test_aligned_tokens_restore_punctuation_and_separators() -> None:
+    japanese = cohere._tokens_from_aligned(
+        {
+            "text": "今日は晴れです。",
+            "chunks": [
+                {"text": "今日は", "timestamp": (0.0, 0.5)},
+                {"text": "晴れです", "timestamp": (0.5, 1.0)},
+            ],
+            "unaligned_words": [],
+            "alignment_error": None,
+        }
+    )
+    assert "".join(token.text for token in japanese) == "今日は晴れです。"
+
+    english = cohere._tokens_from_aligned(
+        {
+            "text": "Hello world.",
+            "chunks": [
+                {"text": "Hello", "timestamp": (0.0, 0.5)},
+                {"text": "world.", "timestamp": (0.5, 1.0)},
+            ],
+            "unaligned_words": [],
+            "alignment_error": None,
+        }
+    )
+    assert "".join(token.text for token in english) == "Hello world."
+
+
+def test_aligned_tokens_reject_unaligned_words() -> None:
+    with pytest.raises(RuntimeError, match="1 word"):
+        cohere._tokens_from_aligned(
+            {
+                "text": "今日は晴れです",
+                "chunks": [{"text": "今日は", "timestamp": (0.0, 0.5)}],
+                "unaligned_words": [{"text": "晴れです", "index": 1}],
+                "alignment_error": "ran past the audio",
+            }
+        )
+
+
 def test_config_rejects_unknown_mode() -> None:
     with pytest.raises(ValueError, match="transcript_mode"):
         CohereConfig(transcript_mode="polite")

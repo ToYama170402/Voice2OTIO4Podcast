@@ -84,20 +84,56 @@ def _transformers_runner(config: CohereConfig) -> TokenRunner:
             language=config.language,
             audio_chunk_index=inputs["audio_chunk_index"],
         )
-        chunks = (
-            aligned[0]["chunks"] if isinstance(aligned, list) else aligned["chunks"]
-        )
-        return [
-            TimedToken(
-                text=str(chunk["text"]),
-                start=float(chunk["timestamp"][0]),
-                end=float(chunk["timestamp"][1]),
-            )
-            for chunk in chunks
-            if chunk["text"]
-        ]
+        entry = aligned[0] if isinstance(aligned, list) else aligned
+        return _tokens_from_aligned(entry)
 
     return run
+
+
+def _tokens_from_aligned(entry: dict[str, Any]) -> list[TimedToken]:
+    """Timed tokens from one ``align_word_timestamps`` result.
+
+    Words the aligner could not time are reported in ``unaligned_words``
+    and absent from ``chunks``; accepting the rest would silently drop
+    them and cache the incomplete transcript, so fail instead.
+    Punctuation-only words are likewise absent from ``chunks``, so the
+    gaps between chunk texts in the full ``text`` (punctuation, word
+    separators) are restored onto the neighbouring token.
+    """
+    unaligned = entry.get("unaligned_words") or []
+    if unaligned:
+        detail = entry.get("alignment_error") or "no alignment error reported"
+        raise RuntimeError(
+            f"Cohere alignment left {len(unaligned)} word(s) untimed: {detail}"
+        )
+    chunks = [chunk for chunk in entry.get("chunks", []) if chunk["text"]]
+    texts = [str(chunk["text"]) for chunk in chunks]
+    full_text = str(entry.get("text") or "")
+    restored: list[str] = []
+    position = 0
+    for text in texts:
+        index = full_text.find(text, position)
+        if index < 0:
+            restored = texts
+            break
+        gap = full_text[position:index]
+        if gap and restored:
+            restored[-1] += gap
+            restored.append(text)
+        else:
+            restored.append(gap + text)
+        position = index + len(text)
+    else:
+        if restored:
+            restored[-1] += full_text[position:]
+    return [
+        TimedToken(
+            text=text,
+            start=float(chunk["timestamp"][0]),
+            end=float(chunk["timestamp"][1]),
+        )
+        for text, chunk in zip(restored, chunks, strict=True)
+    ]
 
 
 def tokens_to_segments(
