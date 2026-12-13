@@ -49,7 +49,7 @@ uv sync --extra cohere
 uv run podcast-preprocessor speaker_a.wav podcast.otio --backend cohere
 ```
 
-既定のverbatimモードでは「えっと」「あの」などのフィラーや言い直しが文字起こしに残り、トークン単位の時刻も付くため、フィラーを独立スライスとして切りやすくなります。フィラーを落としたい場合は `--cohere-mode clean` を指定します。モデルは既定でNano（450M）で、`--cohere-model CohereLabs/cohere-transcribe-2.0` で2Bモデルに切り替えられます。初回実行時にモデルがダウンロードされます。SenseVoiceより重いため、長時間の音声では時間がかかります。
+既定のverbatimモードでは「えっと」「あの」などのフィラーや言い直しが文字起こしに残り、トークン単位の時刻も付くため、フィラーを独立スライスとして切りやすくなります。フィラーを落としたい場合は `--cohere-mode clean` を指定します。モデルはNano（450M）のONNX版（int8、約626MB）で、初回実行時にキャッシュへダウンロードされ、SHA256で検証されます。推論はONNX RuntimeでCPU実行されます。SenseVoiceより重いため、長時間の音声では時間がかかります。手元のモデルディレクトリを使う場合は `--cohere-model-dir` で指定できます。
 
 ### 長時間の音声・途中で止まっても大丈夫なようにする
 

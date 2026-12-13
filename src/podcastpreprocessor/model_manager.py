@@ -1,4 +1,4 @@
-"""Download and cache official sherpa-onnx SenseVoice models."""
+"""Download and cache ASR models (SenseVoice, Silero VAD, Cohere)."""
 
 import hashlib
 import os
@@ -199,6 +199,115 @@ class SenseVoiceModelManager:
                 f"tokens.txt が必要です: {model_dir}"
             )
         return model_path, tokens_path
+
+
+# Community ONNX build of Cohere Transcribe 2.0 Nano (Apache 2.0) that
+# keeps both word-timestamp heads. Pinned to a revision and verified by
+# SHA256 because it is not an official Cohere release.
+_COHERE_MODEL_REPO = "Casual764636/cohere-transcribe-2.0-nano-onnx"
+_COHERE_MODEL_REVISION = "2773f8b20cc00d289a0b3ee828b65132c4102e48"
+_COHERE_MODEL_FILES = {
+    "preprocessor.onnx": (
+        "a2bbea3cb8695d43c63bbf25c2a06af1be20d210c7cde9b30cb01c708d20841d"
+    ),
+    "encoder.q8f.onnx": (
+        "d7db49f12664c408760aaa5318e3e6c0cb8b5b9db3b212a2fa360e02cfe211d9"
+    ),
+    "encoder.q8f.onnx.data": (
+        "7ea277e47559b903c49985624ac721a786159d6062ef785ce2ff484bff1f737f"
+    ),
+    "decoder.q8.onnx": (
+        "4990bdab0ca8ba6a5d0d57e4f2deb0dd1a560d1bacb8c2efa1fd6be326277f6a"
+    ),
+    "decoder.q8.onnx.data": (
+        "8ed89221bbcb0975f52b4631b3e1d02a0d4c8eb63818cb977aedd032eef3f575"
+    ),
+    "tokenizer.json": (
+        "e1d0e811976d86979b8d4320d26b52c626b45588b1d9bb39846613bdb054fee5"
+    ),
+    "alignment_tokenizer/tokenizer.json": (
+        "f8cc0473d6eddf38289a2084c3a12bbf211911ff95819fe5f3ee43c113bb1587"
+    ),
+    "alignment_tokenizer/tokenizer_config.json": (
+        "0c661b8af99274bf302673793b8e85ae90050d330a8be42cf121f61c64c75f68"
+    ),
+}
+
+
+class CohereModelManager:
+    """Resolve the Cohere Transcribe ONNX model directory, downloading
+    the pinned build into the cache on first use."""
+
+    def __init__(
+        self,
+        cache_dir: str | Path | None = None,
+        timeout: float = 60.0,
+    ) -> None:
+        default_cache = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache"))
+        self._cache_dir = Path(cache_dir or default_cache / "podcastpreprocessor")
+        self._timeout = timeout
+
+    def resolve(
+        self,
+        model_dir: str | Path | None = None,
+        offline: bool = False,
+    ) -> Path:
+        if model_dir is not None:
+            return self._validate_model_dir(Path(model_dir))
+        target_dir = (
+            self._cache_dir / "cohere" / f"nano-int8-{_COHERE_MODEL_REVISION[:7]}"
+        )
+        if all((target_dir / name).is_file() for name in _COHERE_MODEL_FILES):
+            return target_dir
+        if offline:
+            raise RuntimeError(
+                f"Cohereモデルがキャッシュにありません: {target_dir}. "
+                "--offlineを外して初回ダウンロードを実行してください。"
+            )
+        target_dir.mkdir(parents=True, exist_ok=True)
+        for name, sha256 in _COHERE_MODEL_FILES.items():
+            target_path = target_dir / name
+            if target_path.is_file() and _sha256(target_path) == sha256:
+                continue
+            self._download_file(name, sha256, target_path)
+        return self._validate_model_dir(target_dir)
+
+    def _download_file(self, name: str, sha256: str, target_path: Path) -> None:
+        url = (
+            f"https://huggingface.co/{_COHERE_MODEL_REPO}"
+            f"/resolve/{_COHERE_MODEL_REVISION}/{name}"
+        )
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(prefix="cohere-", dir=target_path.parent) as temp:
+            temp_path = Path(temp) / Path(name).name
+            try:
+                with (
+                    _open_url(url, self._timeout) as response,
+                    temp_path.open("wb") as output,
+                ):
+                    shutil.copyfileobj(response, output)
+            except OSError as error:
+                raise RuntimeError(
+                    f"Cohereモデルのダウンロードに失敗しました: {url}"
+                ) from error
+            digest = _sha256(temp_path)
+            if digest != sha256:
+                raise RuntimeError(
+                    "CohereモデルのSHA256検証に失敗しました。"
+                    f" {name}: expected={sha256} actual={digest}"
+                )
+            temp_path.replace(target_path)
+
+    def _validate_model_dir(self, model_dir: Path) -> Path:
+        missing = [
+            name for name in _COHERE_MODEL_FILES if not (model_dir / name).is_file()
+        ]
+        if missing:
+            raise RuntimeError(
+                "Cohereモデルディレクトリに必要なファイルがありません: "
+                f"{', '.join(missing)} ({model_dir})"
+            )
+        return model_dir
 
 
 def _open_url(url: str, timeout: float) -> IO[bytes]:

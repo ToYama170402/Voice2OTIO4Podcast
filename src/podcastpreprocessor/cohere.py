@@ -1,4 +1,4 @@
-"""Cohere Transcribe 2 backend (optional, transformers-based).
+"""Cohere Transcribe 2 backend (optional, ONNX Runtime).
 
 Cohere Transcribe 2 (CohereLabs/cohere-transcribe-2.0, Apache 2.0) is an
 open-weight ASR model whose ``verbatim`` mode keeps fillers and
@@ -6,22 +6,63 @@ repetitions that SenseVoice drops, and which emits per-token timestamps
 for Japanese. That makes it a good fit for filler slicing: the filler
 words are present in the transcript *and* timed.
 
-Requires the ``cohere`` extra (transformers, torch, torchaudio,
-soundfile, soxr). The 450M Nano variant
-(``CohereLabs/cohere-transcribe-2.0-nano``) is the default because it ran
-at roughly 0.26x real time on CPU with about 2 GB RSS in local
-evaluation; pass ``model_id`` to use the 2B model instead.
+This backend runs the 450M Nano variant as ONNX graphs on CPU through
+onnxruntime (already a core dependency), so no torch is needed. The
+graphs are a community int8 build that keeps both word-timestamp heads
+(the 80 ms CTC head and the 10 ms word-boundary head); see
+``model_manager.CohereModelManager`` for the pinned download. Word times
+follow the official processor's algorithm: CTC forced alignment of the
+transcript on the timestamp head, refined by the boundary head.
+
+Requires the ``cohere`` extra (tokenizers, soundfile).
 """
 
+import math
+import unicodedata
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from itertools import pairwise
+from pathlib import Path
 from typing import Any
 
+import numpy as np
+
 from .audio_io import prepare_audio
+from .model_manager import CohereModelManager
 from .models import AudioInput, RawSegment, WordTimestamp, as_audio_input
 from .transcriber import PhaseCallback, ProgressCallback, TranscriptionResult
 
-DEFAULT_MODEL_ID = "CohereLabs/cohere-transcribe-2.0-nano"
+# Decoder prompt: [▁, <|startofcontext|>, <|startoftranscript|>, <|pnc|>,
+# mode, language]. Mode is 221 (<|verbatim|>) or 222 (<|clean|>).
+_PROMPT_PREFIX = (13764, 7, 4, 5)
+_MODE_IDS = {"verbatim": 221, "clean": 222}
+_LANGUAGE_IDS = {
+    "ar": 28,
+    "de": 76,
+    "el": 77,
+    "en": 62,
+    "es": 169,
+    "fr": 69,
+    "it": 97,
+    "ja": 98,
+    "ko": 110,
+    "nl": 60,
+    "pl": 148,
+    "pt": 149,
+    "vi": 194,
+    "zh": 50,
+}
+_NO_SPACE_LANGUAGES = {"ja", "zh"}
+_EOS_ID = 3
+_SPECIAL_ID_LIMIT = 255  # token ids below this are special and not text
+_BLANK_ID = 14964  # alignment tokenizer id of "▁", the CTC blank
+_SUBSAMPLING = 8  # spectrogram frames per CTC head frame
+_HOP_SECONDS = 0.01  # 160-sample hop at 16 kHz
+_SAMPLE_RATE = 16000
+_MAX_WINDOW_SECONDS = 30.0  # the model takes at most ~35 s per window
+_BOUNDARY_WINDOW_FRAMES = 48
+_BOUNDARY_PENALTY = 0.05
+_BOUNDARY_MIN_DURATION_FRAMES = 6
 
 
 @dataclass(frozen=True)
@@ -39,101 +80,419 @@ TokenRunner = Callable[[str], list[TimedToken]]
 
 @dataclass(frozen=True)
 class CohereConfig:
-    model_id: str = DEFAULT_MODEL_ID
     language: str = "ja"
     transcript_mode: str = "verbatim"
+    model_dir: str | None = None
+    cache_dir: str | None = None
+    offline: bool = False
+    num_threads: int = 4
 
     def __post_init__(self) -> None:
-        if self.transcript_mode not in ("verbatim", "clean"):
+        if self.transcript_mode not in _MODE_IDS:
             raise ValueError("transcript_mode must be 'verbatim' or 'clean'")
+        if self.language not in _LANGUAGE_IDS:
+            supported = ", ".join(sorted(_LANGUAGE_IDS))
+            raise ValueError(
+                f"unsupported Cohere language {self.language!r}; supported: {supported}"
+            )
 
 
-def _transformers_runner(config: CohereConfig) -> TokenRunner:
-    try:
-        import torch
-        from transformers import AutoModelForSpeechSeq2Seq, AutoProcessor
-    except ImportError as error:
-        raise RuntimeError(
-            "Cohere backend requires the cohere extra: "
-            "uv sync --extra cohere (or pip install 'podcastpreprocessor[cohere]')"
-        ) from error
+def _forced_align(log_probs: np.ndarray, labels: list[int], blank: int) -> list[int]:
+    """CTC forced alignment; returns the aligned label per frame.
 
-    processor = AutoProcessor.from_pretrained(config.model_id)
-    model = AutoModelForSpeechSeq2Seq.from_pretrained(
-        config.model_id, dtype=torch.bfloat16
-    )
-    model.eval()
-
-    def run(audio_path: str) -> list[TimedToken]:
-        inputs = processor.apply_transcription_request(
-            audio_path,
-            language=config.language,
-            transcript_mode=config.transcript_mode,
-        ).to(model.device, dtype=model.dtype)
-        with torch.inference_mode():
-            outputs = model.generate(**inputs, return_alignment_logits=True)
-        transcripts = processor.decode(
-            outputs.sequences,
-            skip_special_tokens=True,
-            audio_chunk_index=inputs["audio_chunk_index"],
-        )
-        aligned = processor.align_word_timestamps(
-            transcripts,
-            outputs.alignment_logits,
-            inputs["attention_mask"],
-            language=config.language,
-            audio_chunk_index=inputs["audio_chunk_index"],
-        )
-        entry = aligned[0] if isinstance(aligned, list) else aligned
-        return _tokens_from_aligned(entry)
-
-    return run
-
-
-def _tokens_from_aligned(entry: dict[str, Any]) -> list[TimedToken]:
-    """Timed tokens from one ``align_word_timestamps`` result.
-
-    Words the aligner could not time are reported in ``unaligned_words``
-    and absent from ``chunks``; accepting the rest would silently drop
-    them and cache the incomplete transcript, so fail instead.
-    Punctuation-only words are likewise absent from ``chunks``, so the
-    gaps between chunk texts in the full ``text`` (punctuation, word
-    separators) are restored onto the neighbouring token.
+    Viterbi over the blank-interleaved state sequence, as in
+    torchaudio's ``forced_align``.
     """
-    unaligned = entry.get("unaligned_words") or []
-    if unaligned:
-        detail = entry.get("alignment_error") or "no alignment error reported"
-        raise RuntimeError(
-            f"Cohere alignment left {len(unaligned)} word(s) untimed: {detail}"
+    frames = log_probs.shape[0]
+    states = [blank]
+    for label in labels:
+        states += [label, blank]
+    num_states = len(states)
+    state_labels = np.array(states)
+    neg = -1e30
+    scores = np.full(num_states, neg)
+    scores[0] = log_probs[0, blank]
+    if num_states > 1:
+        scores[1] = log_probs[0, states[1]]
+    backpointers = np.zeros((frames, num_states), dtype=np.int32)
+    for t in range(1, frames):
+        candidates = np.stack(
+            [
+                scores,
+                np.concatenate([[neg], scores[:-1]]),
+                np.concatenate([[neg, neg], scores[:-2]]),
+            ]
         )
-    chunks = [chunk for chunk in entry.get("chunks", []) if chunk["text"]]
-    texts = [str(chunk["text"]) for chunk in chunks]
-    full_text = str(entry.get("text") or "")
-    restored: list[str] = []
-    position = 0
-    for text in texts:
-        index = full_text.find(text, position)
-        if index < 0:
-            restored = texts
-            break
-        gap = full_text[position:index]
-        if gap and restored:
-            restored[-1] += gap
-            restored.append(text)
+        # Skipping a blank is only allowed into a label that differs
+        # from the label two states back.
+        skip_ok = np.ones(num_states, dtype=bool)
+        skip_ok[2:] = state_labels[2:] != state_labels[:-2]
+        skip_ok &= state_labels != blank
+        candidates[2] = np.where(skip_ok, candidates[2], neg)
+        choice = np.argmax(candidates, axis=0)
+        backpointers[t] = np.arange(num_states) - choice
+        scores = candidates[choice, np.arange(num_states)] + log_probs[t, state_labels]
+    state = num_states - 1
+    if num_states > 1 and scores[num_states - 2] > scores[state]:
+        state = num_states - 2
+    path = [state]
+    for t in range(frames - 1, 0, -1):
+        state = int(backpointers[t, state])
+        path.append(state)
+    path.reverse()
+    return [states[s] for s in path]
+
+
+def _merge_spans(frame_labels: list[int], blank: int) -> list[tuple[int, int]]:
+    """One (start, end) frame span per non-blank label run, end exclusive."""
+    spans: list[tuple[int, int]] = []
+    start = 0
+    previous = blank
+    for i, label in enumerate(frame_labels):
+        if label != previous:
+            if previous != blank:
+                spans.append((start, i))
+            start = i
+            previous = label
+    if previous != blank:
+        spans.append((start, len(frame_labels)))
+    return spans
+
+
+def _place_word_boundaries(
+    start_scores: np.ndarray,
+    end_scores: np.ndarray,
+    anchors: list[tuple[float, float]],
+    window: float,
+    penalty: float,
+    min_duration: int,
+) -> list[tuple[int, int]] | None:
+    """Place word starts/ends near CTC anchors by boundary-head scores.
+
+    Ported from transformers' ``_place_word_boundaries`` (Apache 2.0):
+    a dynamic program over start_1 < end_1 <= start_2 < end_2 <= ...
+    with each word at least ``min_duration`` frames long and each
+    boundary within ``window`` frames of its anchor, maximizing the
+    boundary scores minus ``penalty`` per frame from the anchors.
+    Returns frame indices, or None if no placement is feasible.
+    """
+    if not anchors:
+        return []
+    num_positions = len(start_scores)
+    unreachable = -1e18
+    previous_start = 0
+    previous_values: np.ndarray | None = None
+    previous_best: np.ndarray | None = None
+    previous_best_index: np.ndarray | None = None
+    backpointers: list[tuple[int, np.ndarray] | None] = []
+    for boundary in range(2 * len(anchors)):
+        anchor = anchors[boundary // 2][boundary % 2]
+        low = int(max(0, math.floor(anchor - window)))
+        high = int(min(num_positions - 1, math.ceil(anchor + window)))
+        if low > high:
+            return None
+        positions = np.arange(low, high + 1)
+        scores = (start_scores if boundary % 2 == 0 else end_scores)[
+            low : high + 1
+        ] - penalty * np.abs(positions - anchor)
+        if (
+            previous_values is None
+            or previous_best is None
+            or previous_best_index is None
+        ):
+            values = scores
+            backpointers.append(None)
         else:
-            restored.append(gap + text)
-        position = index + len(text)
-    else:
-        if restored:
-            restored[-1] += full_text[position:]
-    return [
-        TimedToken(
-            text=text,
-            start=float(chunk["timestamp"][0]),
-            end=float(chunk["timestamp"][1]),
+            gap = min_duration if boundary % 2 == 1 else 0
+            latest = (
+                np.minimum(positions - gap, previous_start + len(previous_values) - 1)
+                - previous_start
+            )
+            reachable = latest >= 0
+            latest = np.clip(latest, 0, None)
+            best = np.where(reachable, previous_best[latest], unreachable)
+            values = np.where(best > unreachable / 2, scores + best, unreachable)
+            backpointers.append(
+                (previous_start, np.where(reachable, previous_best_index[latest], 0))
+            )
+        if values.max() < unreachable / 2:
+            return None
+        previous_start, previous_values = low, values
+        previous_best = np.maximum.accumulate(values)
+        indices = np.arange(len(values))
+        previous_best_index = np.maximum.accumulate(
+            np.where(values >= previous_best, indices, 0)
         )
-        for text, chunk in zip(restored, chunks, strict=True)
-    ]
+    if previous_values is None:  # pragma: no cover - anchors is non-empty
+        return None
+    position = previous_start + int(np.argmax(previous_values))
+    path = [position]
+    window_start = previous_start
+    for boundary in range(2 * len(anchors) - 1, 0, -1):
+        entry = backpointers[boundary]
+        if entry is None:  # pragma: no cover - only boundary 0 has no entry
+            return None
+        start, index = entry
+        position = start + int(index[position - window_start])
+        window_start = start
+        path.append(position)
+    path.reverse()
+    return [(path[2 * w], path[2 * w + 1]) for w in range(len(anchors))]
+
+
+def _split_windows(audio: np.ndarray) -> list[tuple[int, int]]:
+    """Split samples into <=30 s windows at quiet points."""
+    max_len = int(_MAX_WINDOW_SECONDS * _SAMPLE_RATE)
+    windows: list[tuple[int, int]] = []
+    start = 0
+    while len(audio) - start > max_len:
+        lo = start + int(max_len * 0.7)
+        hi = start + max_len
+        frame = int(0.2 * _SAMPLE_RATE)
+        energies = [
+            float(np.mean(audio[i : i + frame] ** 2))
+            for i in range(lo, hi - frame, frame // 2)
+        ]
+        cut = lo + int(np.argmin(energies)) * (frame // 2) + frame // 2
+        windows.append((start, cut))
+        start = cut
+    windows.append((start, len(audio)))
+    return windows
+
+
+class _OnnxRunner:
+    """Greedy decoding + word alignment over the ONNX graphs."""
+
+    def __init__(
+        self,
+        config: CohereConfig,
+        progress: Callable[[float, float], None] | None = None,
+    ) -> None:
+        try:
+            import onnxruntime as ort
+            from tokenizers import Tokenizer
+        except ImportError as error:
+            raise RuntimeError(
+                "Cohere backend requires the cohere extra: "
+                "uv sync --extra cohere (or pip install 'podcastpreprocessor[cohere]')"
+            ) from error
+        model_dir = CohereModelManager(config.cache_dir).resolve(
+            model_dir=config.model_dir, offline=config.offline
+        )
+        self._config = config
+        self._progress = progress
+        self._preprocessor = self._session(ort, model_dir / "preprocessor.onnx")
+        self._encoder = self._session(ort, model_dir / "encoder.q8f.onnx")
+        self._decoder = self._session(ort, model_dir / "decoder.q8.onnx")
+        self._tokenizer = Tokenizer.from_file(str(model_dir / "tokenizer.json"))
+        self._alignment_tokenizer = Tokenizer.from_file(
+            str(model_dir / "alignment_tokenizer" / "tokenizer.json")
+        )
+
+    def _session(self, ort: Any, path: Path) -> Any:
+        options = ort.SessionOptions()
+        options.intra_op_num_threads = max(1, self._config.num_threads)
+        options.inter_op_num_threads = 1
+        return ort.InferenceSession(
+            str(path), sess_options=options, providers=["CPUExecutionProvider"]
+        )
+
+    def __call__(self, audio_path: str) -> list[TimedToken]:
+        import soundfile
+
+        audio, sample_rate = soundfile.read(audio_path, dtype="float32")
+        if sample_rate != _SAMPLE_RATE or audio.ndim != 1:
+            raise RuntimeError(
+                f"Cohere backend expects 16 kHz mono audio: {audio_path}"
+            )
+        duration = len(audio) / _SAMPLE_RATE
+        tokens: list[TimedToken] = []
+        for start, end in _split_windows(audio):
+            offset = start / _SAMPLE_RATE
+            tokens.extend(
+                TimedToken(token.text, token.start + offset, token.end + offset)
+                for token in self._transcribe_window(audio[start:end])
+            )
+            if self._progress is not None:
+                self._progress(end / _SAMPLE_RATE, duration)
+        return tokens
+
+    def _transcribe_window(self, audio: np.ndarray) -> list[TimedToken]:
+        features = self._preprocessor.run(
+            None, {"audio": audio[None, :].astype(np.float32)}
+        )[0]
+        num_frames = int(features.shape[1])
+        enc_names = [o.name for o in self._encoder.get_outputs()]
+        enc = dict(
+            zip(
+                enc_names,
+                self._encoder.run(None, {"input_features": features}),
+                strict=True,
+            )
+        )
+        cross = {k: v for k, v in enc.items() if k.startswith("cross.")}
+        generated = self._decode(cross, len(audio) / _SAMPLE_RATE)
+        return self._align(
+            generated, enc["ctc_logits"][0], enc["boundary_logits"][0], num_frames
+        )
+
+    def _decode(self, cross: dict[str, np.ndarray], seconds: float) -> list[int]:
+        prompt = [
+            *_PROMPT_PREFIX,
+            _MODE_IDS[self._config.transcript_mode],
+            _LANGUAGE_IDS[self._config.language],
+        ]
+        input_ids = np.array([prompt], dtype=np.int64)
+        past = {
+            f"past.{layer}.{kind}": np.zeros((1, 4, 0, 128), dtype=np.float32)
+            for layer in range(4)
+            for kind in ("key", "value")
+        }
+        # Cap generation: on noisy windows greedy decoding can repeat a
+        # word until the cap; ~6 tokens per second is plenty for speech.
+        max_tokens = int(6 * seconds) + 16
+        generated: list[int] = []
+        for _ in range(max_tokens):
+            outputs = self._decoder.run(None, {"input_ids": input_ids, **past, **cross})
+            names = [o.name for o in self._decoder.get_outputs()]
+            out = dict(zip(names, outputs, strict=True))
+            next_id = int(np.argmax(out["logits"][0]))
+            past = {
+                f"past.{layer}.{kind}": out[f"present.{layer}.{kind}"]
+                for layer in range(4)
+                for kind in ("key", "value")
+            }
+            if next_id == _EOS_ID:
+                break
+            generated.append(next_id)
+            input_ids = np.array([[next_id]], dtype=np.int64)
+        return [token_id for token_id in generated if token_id >= _SPECIAL_ID_LIMIT]
+
+    def _words_from_ids(self, token_ids: list[int]) -> list[tuple[str, list[int]]]:
+        """Group generated ids into words with their CTC labels.
+
+        Japanese/Chinese are timed token by token; other languages are
+        grouped at the word-start marker. Byte-fallback pieces are kept
+        with their neighbours so decoding yields whole characters.
+        """
+        no_space = self._config.language in _NO_SPACE_LANGUAGES
+        groups: list[list[int]] = []
+        for token_id in token_ids:
+            piece = self._tokenizer.id_to_token(token_id) or ""
+            is_byte = piece.startswith("<0x") and piece.endswith(">")
+            starts_word = piece.startswith("▁")
+            previous_is_byte = bool(groups) and _is_byte_piece(
+                self._tokenizer.id_to_token(groups[-1][-1]) or ""
+            )
+            join_previous = (is_byte and previous_is_byte) or (
+                not no_space and not starts_word and not previous_is_byte
+            )
+            if groups and join_previous:
+                groups[-1].append(token_id)
+            else:
+                groups.append([token_id])
+        words: list[tuple[str, list[int]]] = []
+        for group in groups:
+            text = self._tokenizer.decode(group)
+            labels = self._alignment_tokenizer.encode(
+                unicodedata.normalize("NFKC", text).casefold(),
+                add_special_tokens=False,
+            ).ids
+            words.append((text, [label for label in labels if label != _BLANK_ID]))
+        return words
+
+    def _align(
+        self,
+        token_ids: list[int],
+        ctc_logits: np.ndarray,
+        boundary_logits: np.ndarray,
+        num_frames: int,
+    ) -> list[TimedToken]:
+        words = self._words_from_ids(token_ids)
+        labels = [label for _, word_labels in words for label in word_labels]
+        if not labels:
+            return []
+        repeats = sum(a == b for a, b in pairwise(labels))
+        head_frames = -(-num_frames // _SUBSAMPLING)
+        split = next(
+            (parts for parts in (1, 2) if head_frames * parts >= len(labels) + repeats),
+            None,
+        )
+        if split is None:
+            # Too little audio for the transcript: accepting a partial
+            # alignment would silently drop words and cache the result.
+            raise RuntimeError(
+                f"Cohere alignment failed: {head_frames} frames are too few "
+                f"for {len(labels)} CTC labels with {repeats} repeats"
+            )
+        logits = ctc_logits[:head_frames].astype(np.float64)
+        log_probs = logits - np.logaddexp.reduce(logits, axis=-1, keepdims=True)
+        if split > 1:
+            log_probs = np.repeat(log_probs, split, axis=0)
+        frame_labels = _forced_align(log_probs, labels, _BLANK_ID)
+        step = _SUBSAMPLING // split
+        label_spans = [
+            (s * step, e * step) for s, e in _merge_spans(frame_labels, _BLANK_ID)
+        ]
+        if len(label_spans) != len(labels):
+            raise RuntimeError(
+                f"Cohere alignment produced {len(label_spans)} spans "
+                f"for {len(labels)} labels"
+            )
+        span_iter = iter(label_spans)
+        pending_prefix = ""
+        word_spans: list[tuple[str, int, int]] = []
+        for word, word_labels in words:
+            spans = [next(span_iter) for _ in word_labels]
+            if not spans:
+                # Punctuation-only word: keep its text on a neighbour.
+                if word_spans:
+                    text, s, e = word_spans[-1]
+                    word_spans[-1] = (text + word, s, e)
+                else:
+                    pending_prefix += word
+                continue
+            word_spans.append((pending_prefix + word, spans[0][0], spans[-1][1]))
+            pending_prefix = ""
+        if pending_prefix and word_spans:
+            text, s, e = word_spans[-1]
+            word_spans[-1] = (text + pending_prefix, s, e)
+        boundaries = self._refine_boundaries(boundary_logits, num_frames, word_spans)
+        if boundaries is None:
+            return [
+                TimedToken(
+                    text,
+                    start * _HOP_SECONDS,
+                    min(end, num_frames) * _HOP_SECONDS,
+                )
+                for text, start, end in word_spans
+            ]
+        return [
+            TimedToken(text, start * _HOP_SECONDS, end * _HOP_SECONDS)
+            for (text, _, _), (start, end) in zip(word_spans, boundaries, strict=True)
+        ]
+
+    def _refine_boundaries(
+        self,
+        boundary_logits: np.ndarray,
+        num_frames: int,
+        word_spans: list[tuple[str, int, int]],
+    ) -> list[tuple[int, int]] | None:
+        scores = boundary_logits[:num_frames].astype(np.float64)
+        scores = -np.logaddexp(0.0, -scores)  # log-sigmoid
+        scores = np.concatenate([scores, scores[-1:]])
+        return _place_word_boundaries(
+            scores[:, 0],
+            scores[:, 1],
+            [(float(s), float(e)) for _, s, e in word_spans],
+            window=_BOUNDARY_WINDOW_FRAMES,
+            penalty=_BOUNDARY_PENALTY,
+            min_duration=_BOUNDARY_MIN_DURATION_FRAMES,
+        )
+
+
+def _is_byte_piece(piece: str) -> bool:
+    return piece.startswith("<0x") and piece.endswith(">")
 
 
 def tokens_to_segments(
@@ -212,11 +571,6 @@ class CohereTranscriber:
         self._config = config or CohereConfig()
         self._runner = runner  # lazy: model load is expensive
 
-    def _run(self, prepared_path: str) -> list[TimedToken]:
-        if self._runner is None:
-            self._runner = _transformers_runner(self._config)
-        return self._runner(prepared_path)
-
     def transcribe(
         self, audio: AudioInput | str, source_id: str = "source_1"
     ) -> list[RawSegment]:
@@ -249,7 +603,15 @@ class CohereTranscriber:
         prepared_path = prepare_audio(spec.path, stream_index=spec.stream_index)
         if phase_callback is not None:
             phase_callback(spec.path, "文字起こし")
-        tokens = self._run(prepared_path)
+        if self._runner is None:
+            progress = None
+            if progress_callback is not None:
+
+                def progress(processed: float, total: float) -> None:
+                    progress_callback(spec.path, processed, total)
+
+            self._runner = _OnnxRunner(self._config, progress=progress)
+        tokens = self._runner(prepared_path)
         segments = tokens_to_segments(tokens, source_id=source_id)
         duration = _media_duration(prepared_path)
         if duration is None:

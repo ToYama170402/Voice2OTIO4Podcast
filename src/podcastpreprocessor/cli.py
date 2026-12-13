@@ -261,10 +261,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     cohere = parser.add_argument_group("Cohere Transcribe のオプション")
     cohere.add_argument(
-        "--cohere-model",
+        "--cohere-model-dir",
         default=None,
-        help="Cohere TranscribeのモデルID"
-        "（既定: CohereLabs/cohere-transcribe-2.0-nano）",
+        help="ローカルのCohere Transcribe ONNXモデルディレクトリ"
+        "（省略時は初回実行時にキャッシュへダウンロード）",
     )
     cohere.add_argument(
         "--cohere-mode",
@@ -319,7 +319,8 @@ def main(argv: list[str] | None = None) -> int:
         }
         if args.backend == "cohere":
             # Only for this backend, so existing cache keys stay valid.
-            settings["cohere_model"] = args.cohere_model
+            settings["cohere_impl"] = "onnx-nano-int8"
+            settings["cohere_model_dir"] = args.cohere_model_dir
             settings["cohere_mode"] = args.cohere_mode
         cache_dir = None
         if not args.no_cache:
@@ -355,8 +356,9 @@ def main(argv: list[str] | None = None) -> int:
                     str(cache_dir) if cache_dir is not None else None
                 ),
                 cpu_threads=args.cpu_threads,
-                cohere_model=args.cohere_model,
+                cohere_model_dir=args.cohere_model_dir,
                 cohere_mode=args.cohere_mode,
+                cohere_offline=args.offline,
             )
 
         def _on_cache_hit(audio_path: str) -> None:

@@ -7,7 +7,7 @@ requires-python = ">=3.11"
 dependencies = [
   "faster-whisper>=1.1.0",
   "numpy>=1.24",
-  "onnxruntime>=1.14.1,<1.33",
+  "onnxruntime>=1.28,<1.33",
   "opentimelineio>=0.17.0",
   "sudachipy>=0.6.8",
   "sudachidict_core>=20230110",
@@ -24,11 +24,8 @@ dev = [
 ]
 sensevoice = ["av>=14", "numpy>=1.24", "sherpa-onnx>=2.0.1", "soundfile>=0.12.1"]
 cohere = [
-  "transformers>=5.27",
-  "torch",
-  "torchaudio",
+  "tokenizers>=0.20",
   "soundfile>=0.12.1",
-  "soxr",
 ]
 
 [project.scripts]
@@ -140,10 +137,10 @@ module = [
   "faster_whisper.*",
   "opentimelineio",
   "opentimelineio.*",
-  "transformers",
-  "transformers.*",
-  "torch",
-  "torch.*",
+  "tokenizers",
+  "tokenizers.*",
+  "onnxruntime",
+  "onnxruntime.*",
 ]
 ignore_missing_imports = true
 follow_imports = "skip"
