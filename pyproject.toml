@@ -23,6 +23,21 @@ dev = [
   "hypothesis>=6.100",
 ]
 sensevoice = ["av>=14", "numpy>=1.24", "sherpa-onnx>=2.0.1", "soundfile>=0.12.1"]
+cohere = [
+  # The pinned ONNX graphs need a newer runtime than the other
+  # backends; keeping the floor here leaves Intel Mac (no wheel for
+  # >=1.28) able to install the base package.
+  "onnxruntime>=1.28,<1.33; sys_platform != 'darwin' or platform_machine != 'x86_64'",
+  "tokenizers>=0.20",
+  "soundfile>=0.12.1",
+]
+
+[tool.uv]
+# onnxruntime >=1.24 has no Intel Mac wheel; fork the lock so that
+# platform keeps the last installable release for the base backends.
+constraint-dependencies = [
+  "onnxruntime<1.24; sys_platform == 'darwin' and platform_machine == 'x86_64'",
+]
 
 [project.scripts]
 podcast-preprocessor = "podcastpreprocessor.cli:main"
@@ -133,6 +148,10 @@ module = [
   "faster_whisper.*",
   "opentimelineio",
   "opentimelineio.*",
+  "tokenizers",
+  "tokenizers.*",
+  "onnxruntime",
+  "onnxruntime.*",
 ]
 ignore_missing_imports = true
 follow_imports = "skip"

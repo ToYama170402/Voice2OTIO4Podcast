@@ -42,6 +42,15 @@ SenseVoiceはフィラーを文字起こしへ残さないため、フィラー�
 uv run podcast-preprocessor speaker_a.wav podcast.otio --backend sensevoice --sensevoice-vad
 ```
 
+### Cohere Transcribe 2でフィラーごと文字起こしする
+
+```bash
+uv sync --extra cohere
+uv run podcast-preprocessor speaker_a.wav podcast.otio --backend cohere
+```
+
+既定のverbatimモードでは「えっと」「あの」などのフィラーや言い直しが文字起こしに残り、トークン単位の時刻も付くため、フィラーを独立スライスとして切りやすくなります。フィラーを落としたい場合は `--cohere-mode clean` を指定します。モデルはNano（450M）のONNX版（int8、約626MB）で、初回実行時にキャッシュへダウンロードされ、SHA256で検証されます。推論はONNX RuntimeでCPU実行されます。SenseVoiceより重いため、長時間の音声では時間がかかります。手元のモデルディレクトリを使う場合は `--cohere-model-dir` で指定できます。
+
 ### 長時間の音声・途中で止まっても大丈夫なようにする
 
 何もしなくても、文字起こし結果はファイルごとにキャッシュされます（既定: `~/.cache/podcastpreprocessor/transcripts/`）。途中で失敗しても、同じ入力・同じ設定で再実行すれば、完了したファイルはキャッシュから読み込まれ、残りだけが処理されます。
@@ -62,7 +71,7 @@ uv run podcast-preprocessor speaker_a.wav podcast.otio --backend sensevoice --of
 
 ### m4aなどの音声を使う
 
-SenseVoiceバックエンドでは、入力音声は推論前に16kHzモノラルWAVへ自動変換されるため、m4a（AAC）などもそのまま渡せます。変換結果は `~/.cache/podcastpreprocessor/converted/` にキャッシュされ、再実行時は変換を省略します（`--sensevoice-audio-cache-dir` で変更可）。
+SenseVoiceとCohereのバックエンドでは、入力音声は推論前に16kHzモノラルWAVへ自動変換されるため、m4a（AAC）などもそのまま渡せます。変換結果は `~/.cache/podcastpreprocessor/converted/` にキャッシュされ、再実行時は変換を省略します（SenseVoiceでは `--sensevoice-audio-cache-dir` で変更可）。変換済みWAVは文字起こしの `--no-cache` とは独立に残るため、不要になったらこのディレクトリを削除してください。
 
 ## オプション一覧
 

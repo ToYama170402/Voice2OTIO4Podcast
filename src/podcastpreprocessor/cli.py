@@ -7,6 +7,7 @@ from pathlib import Path
 from .audio_io import list_audio_streams
 from .factory import build_transcriber
 from .filler_detector import FillerRegion, detect_filler_candidates
+from .model_manager import cohere_model_identity
 from .models import (
     AudioInput,
     AudioSource,
@@ -97,7 +98,7 @@ def build_parser() -> argparse.ArgumentParser:
     common = parser.add_argument_group("共通のオプション")
     common.add_argument(
         "--backend",
-        choices=("faster-whisper", "sensevoice"),
+        choices=("faster-whisper", "sensevoice", "cohere"),
         default="faster-whisper",
         help="文字起こしのバックエンド（既定: faster-whisper）",
     )
@@ -259,6 +260,21 @@ def build_parser() -> argparse.ArgumentParser:
         help="エネルギーVADのしきい値（最大フレームに対するdB、既定: -40）",
     )
 
+    cohere = parser.add_argument_group("Cohere Transcribe のオプション")
+    cohere.add_argument(
+        "--cohere-model-dir",
+        default=None,
+        help="ローカルのCohere Transcribe ONNXモデルディレクトリ"
+        "（省略時は初回実行時にキャッシュへダウンロード）",
+    )
+    cohere.add_argument(
+        "--cohere-mode",
+        choices=("verbatim", "clean"),
+        default="verbatim",
+        help="文字起こしモード。verbatimはフィラーや言い直しを残し、"
+        "cleanは取り除きます（既定: verbatim）",
+    )
+
     cache = parser.add_argument_group("キャッシュのオプション")
     cache.add_argument(
         "--cache-dir",
@@ -302,6 +318,11 @@ def main(argv: list[str] | None = None) -> int:
             "sensevoice_vad_min_speech_s": args.sensevoice_vad_min_speech_s,
             "sensevoice_vad_max_speech_s": args.sensevoice_vad_max_speech_s,
         }
+        if args.backend == "cohere":
+            # Only for this backend, so existing cache keys stay valid.
+            settings["cohere_impl"] = "onnx-nano-int8"
+            settings["cohere_model"] = cohere_model_identity(args.cohere_model_dir)
+            settings["cohere_mode"] = args.cohere_mode
         cache_dir = None
         if not args.no_cache:
             cache_dir = Path(args.cache_dir) if args.cache_dir else default_cache_dir()
@@ -336,6 +357,9 @@ def main(argv: list[str] | None = None) -> int:
                     str(cache_dir) if cache_dir is not None else None
                 ),
                 cpu_threads=args.cpu_threads,
+                cohere_model_dir=args.cohere_model_dir,
+                cohere_mode=args.cohere_mode,
+                cohere_offline=args.offline,
             )
 
         def _on_cache_hit(audio_path: str) -> None:
