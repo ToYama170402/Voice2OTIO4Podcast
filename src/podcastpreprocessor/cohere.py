@@ -66,6 +66,24 @@ _BOUNDARY_PENALTY = 0.05
 _BOUNDARY_MIN_DURATION_FRAMES = 6
 
 
+def _window_separator(previous: str, following: str, language: str) -> str:
+    """Word separator to restore between two adjacent windows.
+
+    Each window decodes on its own, so the first word of a window
+    loses its leading separator (SentencePiece strips it at the
+    start of a sequence) and would join the previous window's last
+    word. Languages without word separators never get one, and a
+    window starting with punctuation attaches to the previous word.
+    """
+    if language in _NO_SPACE_LANGUAGES or not previous or not following:
+        return ""
+    if previous[-1].isspace() or following[0].isspace():
+        return ""
+    if unicodedata.category(following[0]).startswith("P"):
+        return ""
+    return " "
+
+
 @dataclass(frozen=True)
 class TimedToken:
     """One transcribed token with its time span in seconds."""
@@ -310,9 +328,19 @@ class _OnnxRunner:
         tokens: list[TimedToken] = []
         for start, end in _split_windows(audio):
             offset = start / _SAMPLE_RATE
+            window_tokens = self._transcribe_window(audio[start:end])
+            if tokens and window_tokens:
+                separator = _window_separator(
+                    tokens[-1].text, window_tokens[0].text, self._config.language
+                )
+                if separator:
+                    first = window_tokens[0]
+                    window_tokens[0] = TimedToken(
+                        separator + first.text, first.start, first.end
+                    )
             tokens.extend(
                 TimedToken(token.text, token.start + offset, token.end + offset)
-                for token in self._transcribe_window(audio[start:end])
+                for token in window_tokens
             )
             if progress is not None:
                 progress(end / _SAMPLE_RATE, duration)

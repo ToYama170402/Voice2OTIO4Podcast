@@ -257,6 +257,19 @@ def test_words_from_ids_keeps_english_word_separators() -> None:
     assert "".join(word for word, _ in words) == "Hello world again"
 
 
+def test_window_separator_restores_english_word_boundary() -> None:
+    assert cohere._window_separator("Hello", "world", "en") == " "
+    assert cohere._window_separator("Hello", " world", "en") == ""
+    assert cohere._window_separator("Hello ", "world", "en") == ""
+    assert cohere._window_separator("Hello", ", world", "en") == ""
+    assert cohere._window_separator("", "world", "en") == ""
+
+
+def test_window_separator_adds_nothing_for_japanese_or_chinese() -> None:
+    assert cohere._window_separator("こんにちは", "世界", "ja") == ""
+    assert cohere._window_separator("你好", "世界", "zh") == ""
+
+
 def test_words_from_ids_adds_no_separator_for_japanese() -> None:
     runner = _runner_with_fakes({300: "あ", 301: "い"})
     words = runner._words_from_ids([300, 301])
