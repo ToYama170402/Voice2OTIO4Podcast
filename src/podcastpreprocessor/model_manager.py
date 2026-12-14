@@ -257,19 +257,25 @@ class CohereModelManager:
         target_dir = (
             self._cache_dir / "cohere" / f"nano-int8-{_COHERE_MODEL_REVISION[:7]}"
         )
-        if all((target_dir / name).is_file() for name in _COHERE_MODEL_FILES):
+        # The cache is only trusted when every file still matches the
+        # pinned hash; a corrupted file is re-fetched (or reported
+        # offline) instead of failing the load on every run.
+        stale = [
+            name
+            for name, sha256 in _COHERE_MODEL_FILES.items()
+            if not (target_dir / name).is_file() or _sha256(target_dir / name) != sha256
+        ]
+        if not stale:
             return target_dir
         if offline:
             raise RuntimeError(
-                f"Cohereモデルがキャッシュにありません: {target_dir}. "
-                "--offlineを外して初回ダウンロードを実行してください。"
+                "Cohereモデルのキャッシュが不足または破損しています: "
+                f"{', '.join(stale)} ({target_dir}). "
+                "--offlineを外して再取得してください。"
             )
         target_dir.mkdir(parents=True, exist_ok=True)
-        for name, sha256 in _COHERE_MODEL_FILES.items():
-            target_path = target_dir / name
-            if target_path.is_file() and _sha256(target_path) == sha256:
-                continue
-            self._download_file(name, sha256, target_path)
+        for name in stale:
+            self._download_file(name, _COHERE_MODEL_FILES[name], target_dir / name)
         return self._validate_model_dir(target_dir)
 
     def _download_file(self, name: str, sha256: str, target_path: Path) -> None:
@@ -308,6 +314,25 @@ class CohereModelManager:
                 f"{', '.join(missing)} ({model_dir})"
             )
         return model_dir
+
+
+def cohere_model_identity(model_dir: str | Path | None) -> str:
+    """Identify the effective Cohere model for the transcript cache key.
+
+    The auto-downloaded model is pinned, so its revision identifies it
+    without touching the cache. An explicit directory is identified by
+    its resolved path plus the hash of each model file, so a relative
+    path that points elsewhere from another working directory, or a
+    model swapped in place, does not reuse another model's transcripts.
+    """
+    if model_dir is None:
+        return f"pinned:{_COHERE_MODEL_REPO}@{_COHERE_MODEL_REVISION}"
+    resolved = Path(model_dir).resolve()
+    parts = [f"dir:{resolved}"]
+    for name in _COHERE_MODEL_FILES:
+        path = resolved / name
+        parts.append(f"{name}={_sha256(path) if path.is_file() else 'missing'}")
+    return ";".join(parts)
 
 
 def _open_url(url: str, timeout: float) -> IO[bytes]:

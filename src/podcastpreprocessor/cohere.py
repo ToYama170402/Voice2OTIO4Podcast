@@ -14,7 +14,8 @@ graphs are a community int8 build that keeps both word-timestamp heads
 follow the official processor's algorithm: CTC forced alignment of the
 transcript on the timestamp head, refined by the boundary head.
 
-Requires the ``cohere`` extra (tokenizers, soundfile).
+Requires the ``cohere`` extra (onnxruntime>=1.28, tokenizers,
+soundfile).
 """
 
 import math
@@ -74,8 +75,10 @@ class TimedToken:
     end: float
 
 
-# Injectable for tests: prepared audio path -> timed tokens.
-TokenRunner = Callable[[str], list[TimedToken]]
+# Injectable for tests: (prepared audio path, window progress) -> tokens.
+# The progress callback is per call so each source reports its own path.
+WindowProgress = Callable[[float, float], None]
+TokenRunner = Callable[[str, WindowProgress | None], list[TimedToken]]
 
 
 @dataclass(frozen=True)
@@ -263,11 +266,7 @@ def _split_windows(audio: np.ndarray) -> list[tuple[int, int]]:
 class _OnnxRunner:
     """Greedy decoding + word alignment over the ONNX graphs."""
 
-    def __init__(
-        self,
-        config: CohereConfig,
-        progress: Callable[[float, float], None] | None = None,
-    ) -> None:
+    def __init__(self, config: CohereConfig) -> None:
         try:
             import onnxruntime as ort
             from tokenizers import Tokenizer
@@ -276,11 +275,11 @@ class _OnnxRunner:
                 "Cohere backend requires the cohere extra: "
                 "uv sync --extra cohere (or pip install 'podcastpreprocessor[cohere]')"
             ) from error
+        _check_onnxruntime_version(ort.__version__)
         model_dir = CohereModelManager(config.cache_dir).resolve(
             model_dir=config.model_dir, offline=config.offline
         )
         self._config = config
-        self._progress = progress
         self._preprocessor = self._session(ort, model_dir / "preprocessor.onnx")
         self._encoder = self._session(ort, model_dir / "encoder.q8f.onnx")
         self._decoder = self._session(ort, model_dir / "decoder.q8.onnx")
@@ -297,7 +296,9 @@ class _OnnxRunner:
             str(path), sess_options=options, providers=["CPUExecutionProvider"]
         )
 
-    def __call__(self, audio_path: str) -> list[TimedToken]:
+    def __call__(
+        self, audio_path: str, progress: WindowProgress | None = None
+    ) -> list[TimedToken]:
         import soundfile
 
         audio, sample_rate = soundfile.read(audio_path, dtype="float32")
@@ -313,8 +314,8 @@ class _OnnxRunner:
                 TimedToken(token.text, token.start + offset, token.end + offset)
                 for token in self._transcribe_window(audio[start:end])
             )
-            if self._progress is not None:
-                self._progress(end / _SAMPLE_RATE, duration)
+            if progress is not None:
+                progress(end / _SAMPLE_RATE, duration)
         return tokens
 
     def _transcribe_window(self, audio: np.ndarray) -> list[TimedToken]:
@@ -352,6 +353,7 @@ class _OnnxRunner:
         # word until the cap; ~6 tokens per second is plenty for speech.
         max_tokens = int(6 * seconds) + 16
         generated: list[int] = []
+        finished = False
         for _ in range(max_tokens):
             outputs = self._decoder.run(None, {"input_ids": input_ids, **past, **cross})
             names = [o.name for o in self._decoder.get_outputs()]
@@ -363,9 +365,18 @@ class _OnnxRunner:
                 for kind in ("key", "value")
             }
             if next_id == _EOS_ID:
+                finished = True
                 break
             generated.append(next_id)
             input_ids = np.array([[next_id]], dtype=np.int64)
+        if not finished:
+            # Accepting the truncated transcript would cache it as a
+            # success and skip re-inference on rerun.
+            raise RuntimeError(
+                f"Cohere decoding did not reach EOS within {max_tokens} "
+                f"tokens for a {seconds:.1f}s window; treating the "
+                "transcript as incomplete"
+            )
         return [token_id for token_id in generated if token_id >= _SPECIAL_ID_LIMIT]
 
     def _words_from_ids(self, token_ids: list[int]) -> list[tuple[str, list[int]]]:
@@ -391,15 +402,42 @@ class _OnnxRunner:
                 groups[-1].append(token_id)
             else:
                 groups.append([token_id])
+        texts = self._group_texts(token_ids, groups)
         words: list[tuple[str, list[int]]] = []
-        for group in groups:
-            text = self._tokenizer.decode(group)
+        for text in texts:
             labels = self._alignment_tokenizer.encode(
                 unicodedata.normalize("NFKC", text).casefold(),
                 add_special_tokens=False,
             ).ids
             words.append((text, [label for label in labels if label != _BLANK_ID]))
         return words
+
+    def _group_texts(self, token_ids: list[int], groups: list[list[int]]) -> list[str]:
+        """Decode each group, keeping separators between groups.
+
+        Decoding a group alone drops its leading word separator
+        (SentencePiece strips it at the start of a sequence), which
+        would join English words together downstream. Slicing the
+        whole-sequence decode by cumulative prefix lengths keeps the
+        separator on the following word; languages without separators
+        are unaffected.
+        """
+        full = self._tokenizer.decode(token_ids)
+        texts: list[str] = []
+        consumed_ids = 0
+        consumed_chars = 0
+        for group in groups:
+            consumed_ids += len(group)
+            prefix = self._tokenizer.decode(token_ids[:consumed_ids])
+            if not full.startswith(prefix) or len(prefix) < consumed_chars:
+                # Decoding is not prefix-stable here (normalization
+                # merged across the boundary); fall back to per-group.
+                return [self._tokenizer.decode(group) for group in groups]
+            texts.append(prefix[consumed_chars:])
+            consumed_chars = len(prefix)
+        if "".join(texts) != full:
+            return [self._tokenizer.decode(group) for group in groups]
+        return texts
 
     def _align(
         self,
@@ -462,7 +500,7 @@ class _OnnxRunner:
             return [
                 TimedToken(
                     text,
-                    start * _HOP_SECONDS,
+                    min(start, num_frames) * _HOP_SECONDS,
                     min(end, num_frames) * _HOP_SECONDS,
                 )
                 for text, start, end in word_spans
@@ -488,6 +526,23 @@ class _OnnxRunner:
             window=_BOUNDARY_WINDOW_FRAMES,
             penalty=_BOUNDARY_PENALTY,
             min_duration=_BOUNDARY_MIN_DURATION_FRAMES,
+        )
+
+
+def _check_onnxruntime_version(version: str) -> None:
+    """The pinned graphs need onnxruntime>=1.28 (opset requirement).
+
+    Platforms without such a wheel (Intel Mac) install the older base
+    runtime, so fail with a clear message instead of an opset error.
+    """
+    parts = []
+    for piece in version.split(".")[:2]:
+        digits = "".join(char for char in piece if char.isdigit())
+        parts.append(int(digits) if digits else 0)
+    if tuple(parts) < (1, 28):
+        raise RuntimeError(
+            f"Cohere backend requires onnxruntime>=1.28, found {version}; "
+            "this platform may not have a suitable wheel (e.g. Intel Mac)"
         )
 
 
@@ -604,14 +659,14 @@ class CohereTranscriber:
         if phase_callback is not None:
             phase_callback(spec.path, "文字起こし")
         if self._runner is None:
-            progress = None
-            if progress_callback is not None:
+            self._runner = _OnnxRunner(self._config)
+        progress: WindowProgress | None = None
+        if progress_callback is not None:
 
-                def progress(processed: float, total: float) -> None:
-                    progress_callback(spec.path, processed, total)
+            def progress(processed: float, total: float) -> None:
+                progress_callback(spec.path, processed, total)
 
-            self._runner = _OnnxRunner(self._config, progress=progress)
-        tokens = self._runner(prepared_path)
+        tokens = self._runner(prepared_path, progress)
         segments = tokens_to_segments(tokens, source_id=source_id)
         duration = _media_duration(prepared_path)
         if duration is None:

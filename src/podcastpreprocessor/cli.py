@@ -7,6 +7,7 @@ from pathlib import Path
 from .audio_io import list_audio_streams
 from .factory import build_transcriber
 from .filler_detector import FillerRegion, detect_filler_candidates
+from .model_manager import cohere_model_identity
 from .models import (
     AudioInput,
     AudioSource,
@@ -320,7 +321,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.backend == "cohere":
             # Only for this backend, so existing cache keys stay valid.
             settings["cohere_impl"] = "onnx-nano-int8"
-            settings["cohere_model_dir"] = args.cohere_model_dir
+            settings["cohere_model"] = cohere_model_identity(args.cohere_model_dir)
             settings["cohere_mode"] = args.cohere_mode
         cache_dir = None
         if not args.no_cache:

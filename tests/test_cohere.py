@@ -1,12 +1,13 @@
 """Cohere backend tests with fakes (no model download)."""
 
+import hashlib
 from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
-from podcastpreprocessor import cohere
+from podcastpreprocessor import cohere, model_manager
 from podcastpreprocessor.cohere import (
     CohereConfig,
     CohereTranscriber,
@@ -14,7 +15,10 @@ from podcastpreprocessor.cohere import (
     tokens_to_segments,
 )
 from podcastpreprocessor.factory import build_transcriber
-from podcastpreprocessor.model_manager import CohereModelManager
+from podcastpreprocessor.model_manager import (
+    CohereModelManager,
+    cohere_model_identity,
+)
 from podcastpreprocessor.models import AudioInput
 
 TOKENS = [
@@ -51,7 +55,7 @@ def test_tokens_split_at_max_segment_length() -> None:
 
 
 def test_transcriber_uses_injected_runner() -> None:
-    transcriber = CohereTranscriber(runner=lambda path: TOKENS)
+    transcriber = CohereTranscriber(runner=lambda path, progress=None: TOKENS)
     segments = transcriber.transcribe("dummy.wav", source_id="source_2")
     assert segments[0].source_id == "source_2"
 
@@ -73,7 +77,9 @@ def test_transcriber_prepares_the_requested_stream(
 
     monkeypatch.setattr(cohere, "prepare_audio", fake_prepare)
     seen: list[str] = []
-    transcriber = CohereTranscriber(runner=lambda path: seen.append(path) or TOKENS)
+    transcriber = CohereTranscriber(
+        runner=lambda path, progress=None: seen.append(path) or TOKENS
+    )
     phases: list[tuple[str, str]] = []
     progress: list[tuple[str, float, float | None]] = []
 
@@ -93,7 +99,7 @@ def test_transcriber_prepares_the_requested_stream(
 
 
 def test_transcriber_handles_no_tokens() -> None:
-    transcriber = CohereTranscriber(runner=lambda path: [])
+    transcriber = CohereTranscriber(runner=lambda path, progress=None: [])
     results = transcriber.transcribe_sources([AudioInput("silent.wav")])
     assert results[0][2] == []
     assert results[0][3] is None
@@ -164,7 +170,9 @@ class _FakeTokenizer:
         return self._pieces[token_id]
 
     def decode(self, token_ids: list[int]) -> str:
-        return "".join(self._pieces[i] for i in token_ids).replace("▁", " ")
+        # SentencePiece strips the separator at the sequence start.
+        text = "".join(self._pieces[i] for i in token_ids).replace("▁", " ")
+        return text.lstrip(" ")
 
 
 class _FakeAlignmentTokenizer:
@@ -235,7 +243,154 @@ def test_factory_builds_cohere_without_loading_model() -> None:
 
 def test_model_manager_validates_and_offline(tmp_path: Path) -> None:
     manager = CohereModelManager(cache_dir=tmp_path)
-    with pytest.raises(RuntimeError, match="キャッシュにありません"):
+    with pytest.raises(RuntimeError, match="不足または破損"):
         manager.resolve(offline=True)
     with pytest.raises(RuntimeError, match="必要なファイルがありません"):
         manager.resolve(model_dir=tmp_path)
+
+
+def test_words_from_ids_keeps_english_word_separators() -> None:
+    runner = _runner_with_fakes({300: "▁Hello", 301: "▁world", 302: "▁again"})
+    runner._config = CohereConfig(language="en")
+    words = runner._words_from_ids([300, 301, 302])
+    assert [word for word, _ in words] == ["Hello", " world", " again"]
+    assert "".join(word for word, _ in words) == "Hello world again"
+
+
+def test_words_from_ids_adds_no_separator_for_japanese() -> None:
+    runner = _runner_with_fakes({300: "あ", 301: "い"})
+    words = runner._words_from_ids([300, 301])
+    assert [word for word, _ in words] == ["あ", "い"]
+
+
+def test_align_clamps_word_start_to_window_length() -> None:
+    runner = _runner_with_fakes({300: "あ", 301: "い", 302: "う"})
+    num_frames = 9  # a 0.09 s tail window; boundary refinement infeasible
+    ctc_logits = np.full((2, 200000), -10.0, dtype=np.float32)
+    ctc_logits[:, cohere._BLANK_ID] = 0.0
+    boundary_logits = np.zeros((num_frames, 2), dtype=np.float32)
+    tokens = runner._align([300, 301, 302], ctc_logits, boundary_logits, num_frames)
+    assert len(tokens) == 3
+    for token in tokens:
+        assert token.start <= token.end <= num_frames * cohere._HOP_SECONDS
+
+
+class _FakeDecoderSession:
+    """Greedy decoder fake emitting a fixed id sequence, then EOS."""
+
+    def __init__(self, emitted: list[int]) -> None:
+        self._emitted = emitted
+        self._step = 0
+
+    def get_outputs(self) -> list[SimpleNamespace]:
+        names = ["logits"] + [
+            f"present.{layer}.{kind}" for layer in range(4) for kind in ("key", "value")
+        ]
+        return [SimpleNamespace(name=name) for name in names]
+
+    def run(self, _outputs: object, _inputs: object) -> list[np.ndarray]:
+        next_id = self._emitted[min(self._step, len(self._emitted) - 1)]
+        self._step += 1
+        logits = np.full((1, 1000), -10.0, dtype=np.float32)
+        logits[0, next_id] = 0.0
+        present = [np.zeros((1, 4, 1, 128), dtype=np.float32) for _ in range(8)]
+        return [logits, *present]
+
+
+def test_decode_rejects_transcript_without_eos() -> None:
+    runner = _runner_with_fakes({})
+    runner._decoder = _FakeDecoderSession([300])  # never emits EOS
+    with pytest.raises(RuntimeError, match="did not reach EOS"):
+        runner._decode({}, seconds=1.0)
+
+
+def test_decode_returns_tokens_up_to_eos() -> None:
+    runner = _runner_with_fakes({})
+    runner._decoder = _FakeDecoderSession([300, 301, cohere._EOS_ID])
+    assert runner._decode({}, seconds=1.0) == [300, 301]
+
+
+def test_progress_is_reported_for_each_source() -> None:
+    seen: list[tuple[str, bool]] = []
+
+    def runner(path: str, progress: cohere.WindowProgress | None) -> list[TimedToken]:
+        seen.append((path, progress is not None))
+        if progress is not None:
+            progress(0.5, 1.0)
+        return TOKENS
+
+    transcriber = CohereTranscriber(runner=runner)
+    # First source without a callback must not disable later progress.
+    transcriber.transcribe_sources([AudioInput("a.wav")])
+    events: list[tuple[str, float, float | None]] = []
+    transcriber.transcribe_sources(
+        [AudioInput("b.wav"), AudioInput("c.wav")],
+        progress_callback=lambda *values: events.append(values),
+    )
+    assert seen == [("a.wav", False), ("b.wav", True), ("c.wav", True)]
+    assert ("b.wav", 0.5, 1.0) in events
+    assert ("c.wav", 0.5, 1.0) in events
+
+
+def test_onnxruntime_version_check() -> None:
+    cohere._check_onnxruntime_version("1.28.0")
+    cohere._check_onnxruntime_version("1.32.0")
+    with pytest.raises(RuntimeError, match=r"onnxruntime>=1\.28"):
+        cohere._check_onnxruntime_version("1.23.2")
+
+
+def _fake_model_files(
+    monkeypatch: pytest.MonkeyPatch, contents: dict[str, bytes]
+) -> dict[str, str]:
+    files = {name: hashlib.sha256(data).hexdigest() for name, data in contents.items()}
+    monkeypatch.setattr(model_manager, "_COHERE_MODEL_FILES", files)
+    return files
+
+
+def test_model_manager_refetches_corrupted_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    contents = {"tokenizer.json": b"{}", "encoder.onnx": b"weights"}
+    _fake_model_files(monkeypatch, contents)
+    manager = CohereModelManager(cache_dir=tmp_path)
+    target = (
+        tmp_path / "cohere" / f"nano-int8-{model_manager._COHERE_MODEL_REVISION[:7]}"
+    )
+    target.mkdir(parents=True)
+    (target / "tokenizer.json").write_bytes(b"")  # corrupted after download
+    (target / "encoder.onnx").write_bytes(contents["encoder.onnx"])
+
+    with pytest.raises(RuntimeError, match=r"tokenizer\.json"):
+        manager.resolve(offline=True)
+
+    downloaded: list[str] = []
+
+    def fake_download(name: str, _sha256: str, target_path: Path) -> None:
+        downloaded.append(name)
+        target_path.write_bytes(contents[name])
+
+    monkeypatch.setattr(manager, "_download_file", fake_download)
+    assert manager.resolve() == target
+    assert downloaded == ["tokenizer.json"]
+    # A healthy cache is reused without downloading.
+    assert manager.resolve(offline=True) == target
+
+
+def test_model_identity_distinguishes_explicit_models(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    contents = {"tokenizer.json": b"{}", "encoder.onnx": b"weights"}
+    _fake_model_files(monkeypatch, contents)
+    assert cohere_model_identity(None).startswith("pinned:")
+
+    first = tmp_path / "first"
+    second = tmp_path / "second"
+    for directory in (first, second):
+        directory.mkdir()
+        for name, data in contents.items():
+            (directory / name).write_bytes(data)
+    assert cohere_model_identity(first) != cohere_model_identity(second)
+
+    before = cohere_model_identity(first)
+    (first / "encoder.onnx").write_bytes(b"swapped")
+    assert cohere_model_identity(first) != before

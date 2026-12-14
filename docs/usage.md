@@ -71,7 +71,7 @@ uv run podcast-preprocessor speaker_a.wav podcast.otio --backend sensevoice --of
 
 ### m4aなどの音声を使う
 
-SenseVoiceバックエンドでは、入力音声は推論前に16kHzモノラルWAVへ自動変換されるため、m4a（AAC）などもそのまま渡せます。変換結果は `~/.cache/podcastpreprocessor/converted/` にキャッシュされ、再実行時は変換を省略します（`--sensevoice-audio-cache-dir` で変更可）。
+SenseVoiceとCohereのバックエンドでは、入力音声は推論前に16kHzモノラルWAVへ自動変換されるため、m4a（AAC）などもそのまま渡せます。変換結果は `~/.cache/podcastpreprocessor/converted/` にキャッシュされ、再実行時は変換を省略します（SenseVoiceでは `--sensevoice-audio-cache-dir` で変更可）。変換済みWAVは文字起こしの `--no-cache` とは独立に残るため、不要になったらこのディレクトリを削除してください。
 
 ## オプション一覧
 
