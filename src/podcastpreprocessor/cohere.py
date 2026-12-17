@@ -281,6 +281,22 @@ def _split_windows(audio: np.ndarray) -> list[tuple[int, int]]:
     return windows
 
 
+class _DecodeIncompleteError(RuntimeError):
+    """Greedy decoding hit the token cap without reaching EOS."""
+
+
+def _quiet_cut(audio: np.ndarray) -> int:
+    """Sample index of the quietest point near the middle of `audio`."""
+    frame = int(0.2 * _SAMPLE_RATE)
+    lo = len(audio) // 4
+    hi = len(audio) - lo
+    energies = [
+        float(np.mean(audio[i : i + frame] ** 2))
+        for i in range(lo, hi - frame, frame // 2)
+    ]
+    return lo + int(np.argmin(energies)) * (frame // 2) + frame // 2
+
+
 class _OnnxRunner:
     """Greedy decoding + word alignment over the ONNX graphs."""
 
@@ -327,8 +343,9 @@ class _OnnxRunner:
         duration = len(audio) / _SAMPLE_RATE
         tokens: list[TimedToken] = []
         for start, end in _split_windows(audio):
-            offset = start / _SAMPLE_RATE
-            window_tokens = self._transcribe_window(audio[start:end])
+            window_tokens = self._transcribe_span(
+                audio[start:end], start / _SAMPLE_RATE
+            )
             if tokens and window_tokens:
                 separator = _window_separator(
                     tokens[-1].text, window_tokens[0].text, self._config.language
@@ -338,13 +355,41 @@ class _OnnxRunner:
                     window_tokens[0] = TimedToken(
                         separator + first.text, first.start, first.end
                     )
-            tokens.extend(
-                TimedToken(token.text, token.start + offset, token.end + offset)
-                for token in window_tokens
-            )
+            tokens.extend(window_tokens)
             if progress is not None:
                 progress(end / _SAMPLE_RATE, duration)
         return tokens
+
+    def _transcribe_span(self, audio: np.ndarray, offset: float) -> list[TimedToken]:
+        """Transcribe one span, splitting it if decoding runs away.
+
+        Fast or filler-heavy speech can exceed the decode token cap
+        for a long window; halving the span at a quiet point gives
+        each half its own cap. Spans under 8 s are not split further:
+        failing there means a genuine repetition loop.
+        """
+        try:
+            window_tokens = self._transcribe_window(audio)
+        except _DecodeIncompleteError:
+            if len(audio) < 8 * _SAMPLE_RATE:
+                raise
+            cut = _quiet_cut(audio)
+            left = self._transcribe_span(audio[:cut], offset)
+            right = self._transcribe_span(audio[cut:], offset + cut / _SAMPLE_RATE)
+            if left and right:
+                separator = _window_separator(
+                    left[-1].text, right[0].text, self._config.language
+                )
+                if separator:
+                    first = right[0]
+                    right[0] = TimedToken(
+                        separator + first.text, first.start, first.end
+                    )
+            return left + right
+        return [
+            TimedToken(token.text, token.start + offset, token.end + offset)
+            for token in window_tokens
+        ]
 
     def _transcribe_window(self, audio: np.ndarray) -> list[TimedToken]:
         features = self._preprocessor.run(
@@ -378,8 +423,10 @@ class _OnnxRunner:
             for kind in ("key", "value")
         }
         # Cap generation: on noisy windows greedy decoding can repeat a
-        # word until the cap; ~6 tokens per second is plenty for speech.
-        max_tokens = int(6 * seconds) + 16
+        # word until the cap. Fast verbatim Japanese exceeds 6 tokens
+        # per second, so allow 12; _transcribe_span splits the window
+        # and retries if even that is not enough.
+        max_tokens = int(12 * seconds) + 16
         generated: list[int] = []
         finished = False
         for _ in range(max_tokens):
@@ -400,7 +447,7 @@ class _OnnxRunner:
         if not finished:
             # Accepting the truncated transcript would cache it as a
             # success and skip re-inference on rerun.
-            raise RuntimeError(
+            raise _DecodeIncompleteError(
                 f"Cohere decoding did not reach EOS within {max_tokens} "
                 f"tokens for a {seconds:.1f}s window; treating the "
                 "transcript as incomplete"
