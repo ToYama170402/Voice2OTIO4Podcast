@@ -323,6 +323,44 @@ def test_decode_returns_tokens_up_to_eos() -> None:
     assert runner._decode({}, seconds=1.0) == [300, 301]
 
 
+def test_decode_allows_fast_verbatim_speech() -> None:
+    # 10 tokens/s in a 21.1 s window overflowed the old 6/s cap.
+    runner = _runner_with_fakes({})
+    runner._decoder = _FakeDecoderSession([300] * 211 + [cohere._EOS_ID])
+    assert len(runner._decode({}, seconds=21.1)) == 211
+
+
+def test_transcribe_span_splits_window_on_decode_overflow() -> None:
+    runner = _runner_with_fakes({})
+    calls: list[int] = []
+
+    def fake_window(audio: np.ndarray) -> list[TimedToken]:
+        calls.append(len(audio))
+        if len(audio) >= 8 * cohere._SAMPLE_RATE:
+            raise cohere._DecodeIncompleteError("overflow")
+        return [TimedToken("あ", 0.0, 0.5)]
+
+    runner._transcribe_window = fake_window  # type: ignore[method-assign]
+    audio = np.zeros(21 * cohere._SAMPLE_RATE, dtype=np.float32)
+    tokens = runner._transcribe_span(audio, offset=100.0)
+    assert len(calls) > 1
+    assert tokens[0].start == 100.0
+    assert all(token.start >= 100.0 for token in tokens)
+    assert [token.start for token in tokens] == sorted(token.start for token in tokens)
+
+
+def test_transcribe_span_gives_up_on_short_window() -> None:
+    runner = _runner_with_fakes({})
+
+    def fake_window(audio: np.ndarray) -> list[TimedToken]:
+        raise cohere._DecodeIncompleteError("overflow")
+
+    runner._transcribe_window = fake_window  # type: ignore[method-assign]
+    audio = np.zeros(4 * cohere._SAMPLE_RATE, dtype=np.float32)
+    with pytest.raises(cohere._DecodeIncompleteError):
+        runner._transcribe_span(audio, offset=0.0)
+
+
 def test_progress_is_reported_for_each_source() -> None:
     seen: list[tuple[str, bool]] = []
 
