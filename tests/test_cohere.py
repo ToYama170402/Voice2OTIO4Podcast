@@ -445,3 +445,75 @@ def test_model_identity_distinguishes_explicit_models(
     before = cohere_model_identity(first)
     (first / "encoder.onnx").write_bytes(b"swapped")
     assert cohere_model_identity(first) != before
+
+
+def test_config_rejects_invalid_vad_parameters() -> None:
+    with pytest.raises(ValueError, match="vad_threshold"):
+        CohereConfig(vad=True, vad_threshold=1.5)
+    with pytest.raises(ValueError, match="VAD durations"):
+        CohereConfig(vad=True, vad_padding_s=-0.1)
+
+
+def _vad_runner(
+    regions: list[tuple[int, int]], **config_kwargs: object
+) -> cohere._OnnxRunner:
+    runner = _runner_with_fakes({})
+    runner._config = CohereConfig(vad=True, **config_kwargs)  # type: ignore[arg-type]
+    runner._speech_detector = lambda audio: regions
+    return runner
+
+
+def test_plan_windows_without_vad_covers_everything() -> None:
+    runner = _runner_with_fakes({})
+    runner._speech_detector = None
+    audio = np.zeros(10 * cohere._SAMPLE_RATE, dtype=np.float32)
+    assert runner._plan_windows(audio) == [(0, len(audio))]
+
+
+def test_plan_windows_with_vad_skips_long_silence() -> None:
+    sr = cohere._SAMPLE_RATE
+    # Speech at 0-5 s and 40-45 s; the 35 s silence between them is
+    # not planned, and window bounds stay on the original timeline.
+    runner = _vad_runner([(0, 5 * sr), (40 * sr, 45 * sr)])
+    audio = np.zeros(50 * sr, dtype=np.float32)
+    assert runner._plan_windows(audio) == [(0, 5 * sr), (40 * sr, 45 * sr)]
+
+
+def test_plan_windows_with_vad_bundles_short_pauses() -> None:
+    sr = cohere._SAMPLE_RATE
+    runner = _vad_runner([(0, 5 * sr), (6 * sr, 10 * sr)])
+    audio = np.zeros(20 * sr, dtype=np.float32)
+    assert runner._plan_windows(audio) == [(0, 10 * sr)]
+
+
+def test_plan_windows_with_vad_splits_long_speech_region() -> None:
+    sr = cohere._SAMPLE_RATE
+    runner = _vad_runner([(10 * sr, 80 * sr)])
+    audio = np.ones(90 * sr, dtype=np.float32)
+    audio[35 * sr : 36 * sr] = 0.0
+    audio[60 * sr : 61 * sr] = 0.0
+    windows = runner._plan_windows(audio)
+    assert windows[0][0] == 10 * sr
+    assert windows[-1][1] == 80 * sr
+    assert all(end - start <= 30 * sr for start, end in windows)
+    # Cuts land inside the quiet seconds, offset by the region start.
+    assert 35 * sr <= windows[0][1] <= 36 * sr
+
+
+def test_plan_windows_with_vad_and_no_speech_is_empty() -> None:
+    runner = _vad_runner([])
+    audio = np.zeros(60 * cohere._SAMPLE_RATE, dtype=np.float32)
+    assert runner._plan_windows(audio) == []
+
+
+def test_runner_with_vad_returns_no_tokens_for_silence(
+    tmp_path: Path,
+) -> None:
+    import soundfile
+
+    silent = tmp_path / "silent.wav"
+    soundfile.write(silent, np.zeros(16000 * 5, dtype=np.float32), 16000)
+    runner = _vad_runner([])
+    progress: list[tuple[float, float]] = []
+    tokens = runner(str(silent), lambda done, total: progress.append((done, total)))
+    assert tokens == []

@@ -88,7 +88,7 @@ uv run podcast-preprocessor speaker_a.wav podcast.otio --backend cohere
 - **字幕分割**: SudachiPyの文節境界でのみ分割し、単語や文節の途中で切らない（最大20文字 / 最大4秒が目安）
 - **キャッシュと再開**: 文字起こし結果はファイルごとにキャッシュされ、途中失敗しても再実行で続きから処理できます。SenseVoiceではチャンク（既定30秒）単位の途中経過も保存されます
 - **音声変換（SenseVoice・Cohere時）**: 入力音声は16kHzモノラルWAVへ変換されてから推論されるため、m4aなども扱えます。変換結果はキャッシュされます
-- **VAD（SenseVoice時）**: `--sensevoice-vad` でSilero VADが発話区間だけを推論し、無音の多い音声を高速化します
+- **VAD**: `--sensevoice-vad`（SenseVoice）/ `--cohere-vad`（Cohere）でSilero VADが発話区間だけを推論し、無音の多い音声を高速化します
 - **進捗表示**: 処理中は全体の進捗率を標準エラーへ表示します（端末接続時のみ）
 
 ## ドキュメント

@@ -16,6 +16,12 @@ transcript on the timestamp head, refined by the boundary head.
 
 Requires the ``cohere`` extra (onnxruntime>=1.28, tokenizers,
 soundfile).
+
+With ``vad`` enabled, Silero VAD first finds the speech regions and
+only windows covering them reach the model, so long silences (the
+other speaker's turn on a per-speaker track, breaks, ...) do not
+occupy the encoder/decoder. Timestamps stay on the original audio
+timeline; nothing is time-compressed.
 """
 
 import math
@@ -29,9 +35,10 @@ from typing import Any
 import numpy as np
 
 from .audio_io import prepare_audio
-from .model_manager import CohereModelManager
+from .model_manager import CohereModelManager, VadModelManager
 from .models import AudioInput, RawSegment, WordTimestamp, as_audio_input
 from .transcriber import PhaseCallback, ProgressCallback, TranscriptionResult
+from .vad import SileroVadDetector, pack_regions_into_windows
 
 # Decoder prompt: [▁, <|startofcontext|>, <|startoftranscript|>, <|pnc|>,
 # mode, language]. Mode is 221 (<|verbatim|>) or 222 (<|clean|>).
@@ -107,6 +114,16 @@ class CohereConfig:
     cache_dir: str | None = None
     offline: bool = False
     num_threads: int = 4
+    # Silero VAD: skip long silences instead of feeding them to the
+    # model. Regions are padded and bundled into <=30 s windows;
+    # pauses up to vad_max_gap_s stay inside a window as context.
+    vad: bool = False
+    vad_model: str | None = None
+    vad_threshold: float = 0.5
+    vad_min_silence_s: float = 0.3
+    vad_min_speech_s: float = 0.1
+    vad_padding_s: float = 0.3
+    vad_max_gap_s: float = 2.0
 
     def __post_init__(self) -> None:
         if self.transcript_mode not in _MODE_IDS:
@@ -116,6 +133,15 @@ class CohereConfig:
             raise ValueError(
                 f"unsupported Cohere language {self.language!r}; supported: {supported}"
             )
+        if not 0 < self.vad_threshold < 1:
+            raise ValueError("vad_threshold must be between 0 and 1")
+        if (
+            self.vad_min_silence_s < 0
+            or self.vad_min_speech_s < 0
+            or self.vad_padding_s < 0
+            or self.vad_max_gap_s < 0
+        ):
+            raise ValueError("VAD durations must be non-negative")
 
 
 def _forced_align(log_probs: np.ndarray, labels: list[int], blank: int) -> list[int]:
@@ -300,7 +326,11 @@ def _quiet_cut(audio: np.ndarray) -> int:
 class _OnnxRunner:
     """Greedy decoding + word alignment over the ONNX graphs."""
 
-    def __init__(self, config: CohereConfig) -> None:
+    def __init__(
+        self,
+        config: CohereConfig,
+        speech_detector: Callable[[np.ndarray], list[tuple[int, int]]] | None = None,
+    ) -> None:
         try:
             import onnxruntime as ort
             from tokenizers import Tokenizer
@@ -321,6 +351,18 @@ class _OnnxRunner:
         self._alignment_tokenizer = Tokenizer.from_file(
             str(model_dir / "alignment_tokenizer" / "tokenizer.json")
         )
+        self._speech_detector = speech_detector
+        if config.vad and self._speech_detector is None:
+            vad_model_path = VadModelManager(config.cache_dir).resolve(
+                config.vad_model, offline=config.offline
+            )
+            self._speech_detector = SileroVadDetector(
+                str(vad_model_path),
+                threshold=config.vad_threshold,
+                min_silence_s=config.vad_min_silence_s,
+                min_speech_s=config.vad_min_speech_s,
+                padding_s=config.vad_padding_s,
+            )
 
     def _session(self, ort: Any, path: Path) -> Any:
         options = ort.SessionOptions()
@@ -342,7 +384,7 @@ class _OnnxRunner:
             )
         duration = len(audio) / _SAMPLE_RATE
         tokens: list[TimedToken] = []
-        for start, end in _split_windows(audio):
+        for start, end in self._plan_windows(audio):
             window_tokens = self._transcribe_span(
                 audio[start:end], start / _SAMPLE_RATE
             )
@@ -359,6 +401,36 @@ class _OnnxRunner:
             if progress is not None:
                 progress(end / _SAMPLE_RATE, duration)
         return tokens
+
+    def _plan_windows(self, audio: np.ndarray) -> list[tuple[int, int]]:
+        """Inference windows as (start, end) sample ranges.
+
+        Without VAD the whole recording is cut into <=30 s windows at
+        quiet points, silence included. With VAD only windows covering
+        speech regions are planned, so long silences never reach the
+        model; a speech region longer than one window is still split
+        at quiet points. No speech at all plans no windows, which
+        transcribes to an empty result instead of an error.
+        """
+        if not self._config.vad or self._speech_detector is None:
+            return _split_windows(audio)
+        regions = self._speech_detector(audio)
+        max_window = int(_MAX_WINDOW_SECONDS * _SAMPLE_RATE)
+        packed = pack_regions_into_windows(
+            regions,
+            max_window_samples=max_window,
+            max_gap_samples=int(self._config.vad_max_gap_s * _SAMPLE_RATE),
+        )
+        windows: list[tuple[int, int]] = []
+        for start, end in packed:
+            if end - start <= max_window:
+                windows.append((start, end))
+            else:
+                windows.extend(
+                    (start + sub_start, start + sub_end)
+                    for sub_start, sub_end in _split_windows(audio[start:end])
+                )
+        return windows
 
     def _transcribe_span(self, audio: np.ndarray, offset: float) -> list[TimedToken]:
         """Transcribe one span, splitting it if decoding runs away.
