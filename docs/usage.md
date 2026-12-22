@@ -51,6 +51,12 @@ uv run podcast-preprocessor speaker_a.wav podcast.otio --backend cohere
 
 既定のverbatimモードでは「えっと」「あの」などのフィラーや言い直しが文字起こしに残り、トークン単位の時刻も付くため、フィラーを独立スライスとして切りやすくなります。フィラーを落としたい場合は `--cohere-mode clean` を指定します。モデルはNano（450M）のONNX版（int8、約626MB）で、初回実行時にキャッシュへダウンロードされ、SHA256で検証されます。推論はONNX RuntimeでCPU実行されます。SenseVoiceより重いため、長時間の音声では時間がかかります。手元のモデルディレクトリを使う場合は `--cohere-model-dir` で指定できます。
 
+無音区間が長い素材（話者ごとのトラックで相手が話している間など）では、`--cohere-vad` を付けるとSilero VADが発話区間だけを推論し、長い無音をモデルへ渡しません。時刻は元の音声のまま保たれます。VADモデル（約0.6MB）は初回実行時にキャッシュへダウンロードされ、SHA256で検証されます。感度は `--cohere-vad-threshold`、発話区間の前後の余白は `--cohere-vad-padding-s` で調整できます。
+
+```bash
+uv run podcast-preprocessor speaker_a.wav podcast.otio --backend cohere --cohere-vad
+```
+
 ### 長時間の音声・途中で止まっても大丈夫なようにする
 
 何もしなくても、文字起こし結果はファイルごとにキャッシュされます（既定: `~/.cache/podcastpreprocessor/transcripts/`）。途中で失敗しても、同じ入力・同じ設定で再実行すれば、完了したファイルはキャッシュから読み込まれ、残りだけが処理されます。

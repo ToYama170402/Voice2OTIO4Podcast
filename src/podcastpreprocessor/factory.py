@@ -35,6 +35,10 @@ def build_transcriber(
     cohere_model_dir: str | None = None,
     cohere_mode: str = "verbatim",
     cohere_offline: bool = False,
+    cohere_vad: bool = False,
+    cohere_vad_model: str | None = None,
+    cohere_vad_threshold: float = 0.5,
+    cohere_vad_padding_s: float = 0.3,
 ) -> Transcriber:
     if backend == "faster-whisper":
         return FasterWhisperTranscriber(model, device, compute_type, cpu_threads)
@@ -68,6 +72,10 @@ def build_transcriber(
                 model_dir=cohere_model_dir,
                 offline=cohere_offline,
                 num_threads=cpu_threads or 4,
+                vad=cohere_vad,
+                vad_model=cohere_vad_model,
+                vad_threshold=cohere_vad_threshold,
+                vad_padding_s=cohere_vad_padding_s,
             )
         )
     raise ValueError(f"unsupported transcription backend: {backend}")

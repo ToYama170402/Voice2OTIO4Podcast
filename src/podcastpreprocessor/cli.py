@@ -274,6 +274,29 @@ def build_parser() -> argparse.ArgumentParser:
         help="文字起こしモード。verbatimはフィラーや言い直しを残し、"
         "cleanは取り除きます（既定: verbatim）",
     )
+    cohere.add_argument(
+        "--cohere-vad",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Silero VADで発話区間だけを推論し、長い無音区間をモデルへ渡さない"
+        "（無音が多い音声で高速化します。無効化は --no-cohere-vad）",
+    )
+    cohere.add_argument(
+        "--cohere-vad-model",
+        help="ローカルのSilero VAD ONNXモデル（省略時はキャッシュへダウンロード）",
+    )
+    cohere.add_argument(
+        "--cohere-vad-threshold",
+        type=float,
+        default=0.5,
+        help="発話確率のしきい値（既定: 0.5）",
+    )
+    cohere.add_argument(
+        "--cohere-vad-padding-s",
+        type=float,
+        default=0.3,
+        help="発話区間の前後に付ける余白（秒、既定: 0.3）",
+    )
 
     cache = parser.add_argument_group("キャッシュのオプション")
     cache.add_argument(
@@ -323,6 +346,14 @@ def main(argv: list[str] | None = None) -> int:
             settings["cohere_impl"] = "onnx-nano-int8"
             settings["cohere_model"] = cohere_model_identity(args.cohere_model_dir)
             settings["cohere_mode"] = args.cohere_mode
+            # VAD changes which audio reaches the model, so transcripts
+            # from another VAD setting must not be reused. Only added
+            # when enabled, so existing cache keys stay valid.
+            if args.cohere_vad:
+                settings["cohere_vad"] = True
+                settings["cohere_vad_model"] = args.cohere_vad_model
+                settings["cohere_vad_threshold"] = args.cohere_vad_threshold
+                settings["cohere_vad_padding_s"] = args.cohere_vad_padding_s
         cache_dir = None
         if not args.no_cache:
             cache_dir = Path(args.cache_dir) if args.cache_dir else default_cache_dir()
@@ -360,6 +391,10 @@ def main(argv: list[str] | None = None) -> int:
                 cohere_model_dir=args.cohere_model_dir,
                 cohere_mode=args.cohere_mode,
                 cohere_offline=args.offline,
+                cohere_vad=args.cohere_vad,
+                cohere_vad_model=args.cohere_vad_model,
+                cohere_vad_threshold=args.cohere_vad_threshold,
+                cohere_vad_padding_s=args.cohere_vad_padding_s,
             )
 
         def _on_cache_hit(audio_path: str) -> None:

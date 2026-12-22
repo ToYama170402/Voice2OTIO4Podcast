@@ -99,47 +99,9 @@ class SenseVoiceModelManager:
         offline: bool = False,
     ) -> Path:
         """Resolve the Silero VAD model from an explicit path or cache."""
-        spec = _VAD_MODEL_SPEC
-        if model_path is not None:
-            path = Path(model_path)
-            if not path.is_file():
-                raise RuntimeError(f"VADモデルが見つかりません: {path}")
-            return path
-
-        target_dir = self._cache_dir / "vad" / "silero"
-        target_path = target_dir / spec.model_name
-        if target_path.is_file():
-            return target_path
-        if offline:
-            raise RuntimeError(
-                f"VADモデルがキャッシュにありません: {target_path}."
-                " --offlineを外して初回ダウンロードを実行してください。"
-            )
-        self._download_file(spec, target_path)
-        return target_path
-
-    def _download_file(self, spec: VadModelSpec, target_path: Path) -> None:
-        target_path.parent.mkdir(parents=True, exist_ok=True)
-        with TemporaryDirectory(prefix="vad-", dir=target_path.parent) as temp:
-            temp_path = Path(temp) / spec.model_name
-            try:
-                with (
-                    _open_url(spec.model_url, self._timeout) as response,
-                    temp_path.open("wb") as output,
-                ):
-                    shutil.copyfileobj(response, output)
-            except OSError as error:
-                raise RuntimeError(
-                    f"VADモデルのダウンロードに失敗しました: {spec.model_url}"
-                ) from error
-            if spec.sha256 is not None:
-                digest = _sha256(temp_path)
-                if digest != spec.sha256:
-                    raise RuntimeError(
-                        "VADモデルのSHA256検証に失敗しました。"
-                        f" expected={spec.sha256} actual={digest}"
-                    )
-            temp_path.replace(target_path)
+        return VadModelManager(self._cache_dir, timeout=self._timeout).resolve(
+            model_path, offline=offline
+        )
 
     def _download_and_extract(
         self, spec: SenseVoiceModelSpec, target_dir: Path
@@ -199,6 +161,72 @@ class SenseVoiceModelManager:
                 f"tokens.txt が必要です: {model_dir}"
             )
         return model_path, tokens_path
+
+
+class VadModelManager:
+    """Resolve the Silero VAD ONNX model, downloading it on first use.
+
+    Shared by every backend that skips silence: the SenseVoice backend
+    feeds it to sherpa-onnx, the Cohere backend runs it directly on
+    onnxruntime. The download is small (~0.6 MB) and SHA256-pinned.
+    """
+
+    def __init__(
+        self,
+        cache_dir: str | Path | None = None,
+        timeout: float = 60.0,
+    ) -> None:
+        default_cache = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache"))
+        self._cache_dir = Path(cache_dir or default_cache / "podcastpreprocessor")
+        self._timeout = timeout
+
+    def resolve(
+        self,
+        model_path: str | Path | None = None,
+        offline: bool = False,
+    ) -> Path:
+        """Resolve the Silero VAD model from an explicit path or cache."""
+        spec = _VAD_MODEL_SPEC
+        if model_path is not None:
+            path = Path(model_path)
+            if not path.is_file():
+                raise RuntimeError(f"VADモデルが見つかりません: {path}")
+            return path
+
+        target_dir = self._cache_dir / "vad" / "silero"
+        target_path = target_dir / spec.model_name
+        if target_path.is_file():
+            return target_path
+        if offline:
+            raise RuntimeError(
+                f"VADモデルがキャッシュにありません: {target_path}."
+                " --offlineを外して初回ダウンロードを実行してください。"
+            )
+        self._download_file(spec, target_path)
+        return target_path
+
+    def _download_file(self, spec: VadModelSpec, target_path: Path) -> None:
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(prefix="vad-", dir=target_path.parent) as temp:
+            temp_path = Path(temp) / spec.model_name
+            try:
+                with (
+                    _open_url(spec.model_url, self._timeout) as response,
+                    temp_path.open("wb") as output,
+                ):
+                    shutil.copyfileobj(response, output)
+            except OSError as error:
+                raise RuntimeError(
+                    f"VADモデルのダウンロードに失敗しました: {spec.model_url}"
+                ) from error
+            if spec.sha256 is not None:
+                digest = _sha256(temp_path)
+                if digest != spec.sha256:
+                    raise RuntimeError(
+                        "VADモデルのSHA256検証に失敗しました。"
+                        f" expected={spec.sha256} actual={digest}"
+                    )
+            temp_path.replace(target_path)
 
 
 # Community ONNX build of Cohere Transcribe 2.0 Nano (Apache 2.0) that
