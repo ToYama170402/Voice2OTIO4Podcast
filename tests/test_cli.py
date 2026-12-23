@@ -146,3 +146,18 @@ def test_main_processes_each_track_of_a_multi_track_file(
     ]
     assert "トラック0の発話" in subtitle_texts
     assert "トラック1の発話" in subtitle_texts
+
+
+def test_vad_flag_defaults_to_auto_and_cohere_flag_is_explicit_only() -> None:
+    from podcastpreprocessor.cli import build_parser
+
+    args = build_parser().parse_args(["a.wav", "o.otio"])
+    assert args.vad == "auto"
+    assert args.cohere_vad is None
+    args = build_parser().parse_args(["a.wav", "o.otio", "--no-vad"])
+    assert args.vad == "off"
+    args = build_parser().parse_args(
+        ["a.wav", "o.otio", "--vad", "on", "--no-cohere-vad"]
+    )
+    assert args.vad == "on"
+    assert args.cohere_vad is False

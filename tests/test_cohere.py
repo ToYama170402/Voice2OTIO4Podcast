@@ -20,6 +20,7 @@ from podcastpreprocessor.model_manager import (
     cohere_model_identity,
 )
 from podcastpreprocessor.models import AudioInput
+from podcastpreprocessor.vad import VadResult, VadService
 
 TOKENS = [
     TimedToken("え", 0.10, 0.30),
@@ -454,18 +455,41 @@ def test_config_rejects_invalid_vad_parameters() -> None:
         CohereConfig(vad=True, vad_padding_s=-0.1)
 
 
+class _FakeVadService(VadService):
+    """Sample-granular probabilities, high exactly inside the regions.
+
+    Window size 1 keeps region bounds at the exact sample positions
+    the window-planning tests assert on.
+    """
+
+    def __init__(self, regions: list[tuple[int, int]]) -> None:
+        self._regions = regions
+
+    def analyze(self, audio: np.ndarray, identity: object) -> VadResult:  # type: ignore[override]
+        probabilities = np.zeros(len(audio), dtype=np.float32)
+        for start, end in self._regions:
+            probabilities[start:end] = 0.9
+        return VadResult(
+            probabilities=probabilities,
+            window_samples=1,
+            audio_samples=len(audio),
+            provider_id="fake:regions",
+        )
+
+
 def _vad_runner(
     regions: list[tuple[int, int]], **config_kwargs: object
 ) -> cohere._OnnxRunner:
     runner = _runner_with_fakes({})
+    config_kwargs.setdefault("vad_padding_s", 0.0)
     runner._config = CohereConfig(vad=True, **config_kwargs)  # type: ignore[arg-type]
-    runner._speech_detector = lambda audio: regions
+    runner._vad_service = _FakeVadService(regions)
     return runner
 
 
 def test_plan_windows_without_vad_covers_everything() -> None:
     runner = _runner_with_fakes({})
-    runner._speech_detector = None
+    runner._vad_service = None
     audio = np.zeros(10 * cohere._SAMPLE_RATE, dtype=np.float32)
     assert runner._plan_windows(audio) == [(0, len(audio))]
 

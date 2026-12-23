@@ -138,6 +138,7 @@ def transcribe_sources_cached(
     progress_callback: ProgressCallback | None = None,
     phase_callback: PhaseCallback | None = None,
     on_cache_hit: Callable[[str], None] | None = None,
+    settings_for_input: Callable[[AudioInput], Mapping[str, object]] | None = None,
 ) -> list[TranscriptionResult]:
     """Transcribe each input, reusing cached results whenever possible.
 
@@ -153,10 +154,16 @@ def transcribe_sources_cached(
         key: str | None = None
         if cache_dir is not None:
             try:
-                key_settings: Mapping[str, object] = settings
+                # Per-source settings (e.g. a resolved VAD auto
+                # decision) replace the run-wide ones for this input.
+                key_settings: Mapping[str, object] = (
+                    settings_for_input(spec)
+                    if settings_for_input is not None
+                    else settings
+                )
                 if spec.stream_index:
                     # Stream 0 keeps the historical key so caches stay valid.
-                    key_settings = {**settings, "stream_index": spec.stream_index}
+                    key_settings = {**key_settings, "stream_index": spec.stream_index}
                 key = cache_key(audio_path, key_settings)
             except OSError:
                 key = None

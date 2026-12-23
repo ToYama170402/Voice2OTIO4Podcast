@@ -38,7 +38,13 @@ from .audio_io import prepare_audio
 from .model_manager import CohereModelManager, VadModelManager
 from .models import AudioInput, RawSegment, WordTimestamp, as_audio_input
 from .transcriber import PhaseCallback, ProgressCallback, TranscriptionResult
-from .vad import SileroVadDetector, pack_regions_into_windows
+from .vad import (
+    SileroVadProvider,
+    VadResult,
+    VadService,
+    audio_identity,
+    pack_regions_into_windows,
+)
 
 # Decoder prompt: [▁, <|startofcontext|>, <|startoftranscript|>, <|pnc|>,
 # mode, language]. Mode is 221 (<|verbatim|>) or 222 (<|clean|>).
@@ -329,7 +335,7 @@ class _OnnxRunner:
     def __init__(
         self,
         config: CohereConfig,
-        speech_detector: Callable[[np.ndarray], list[tuple[int, int]]] | None = None,
+        vad_service: VadService | None = None,
     ) -> None:
         try:
             import onnxruntime as ort
@@ -351,18 +357,12 @@ class _OnnxRunner:
         self._alignment_tokenizer = Tokenizer.from_file(
             str(model_dir / "alignment_tokenizer" / "tokenizer.json")
         )
-        self._speech_detector = speech_detector
-        if config.vad and self._speech_detector is None:
+        self._vad_service = vad_service
+        if config.vad and self._vad_service is None:
             vad_model_path = VadModelManager(config.cache_dir).resolve(
                 config.vad_model, offline=config.offline
             )
-            self._speech_detector = SileroVadDetector(
-                str(vad_model_path),
-                threshold=config.vad_threshold,
-                min_silence_s=config.vad_min_silence_s,
-                min_speech_s=config.vad_min_speech_s,
-                padding_s=config.vad_padding_s,
-            )
+            self._vad_service = VadService(SileroVadProvider(str(vad_model_path)))
 
     def _session(self, ort: Any, path: Path) -> Any:
         options = ort.SessionOptions()
@@ -373,7 +373,12 @@ class _OnnxRunner:
         )
 
     def __call__(
-        self, audio_path: str, progress: WindowProgress | None = None
+        self,
+        audio_path: str,
+        progress: WindowProgress | None = None,
+        *,
+        vad_enabled: bool | None = None,
+        vad_identity: dict[str, object] | None = None,
     ) -> list[TimedToken]:
         import soundfile
 
@@ -384,7 +389,12 @@ class _OnnxRunner:
             )
         duration = len(audio) / _SAMPLE_RATE
         tokens: list[TimedToken] = []
-        for start, end in self._plan_windows(audio):
+        enabled = self._config.vad if vad_enabled is None else vad_enabled
+        vad_result = None
+        if enabled and self._vad_service is not None:
+            identity = vad_identity or audio_identity(audio_path)
+            vad_result = self._vad_service.analyze(audio, identity)
+        for start, end in self._plan_windows(audio, vad_result):
             window_tokens = self._transcribe_span(
                 audio[start:end], start / _SAMPLE_RATE
             )
@@ -402,7 +412,9 @@ class _OnnxRunner:
                 progress(end / _SAMPLE_RATE, duration)
         return tokens
 
-    def _plan_windows(self, audio: np.ndarray) -> list[tuple[int, int]]:
+    def _plan_windows(
+        self, audio: np.ndarray, vad_result: VadResult | None = None
+    ) -> list[tuple[int, int]]:
         """Inference windows as (start, end) sample ranges.
 
         Without VAD the whole recording is cut into <=30 s windows at
@@ -412,9 +424,18 @@ class _OnnxRunner:
         at quiet points. No speech at all plans no windows, which
         transcribes to an empty result instead of an error.
         """
-        if not self._config.vad or self._speech_detector is None:
-            return _split_windows(audio)
-        regions = self._speech_detector(audio)
+        if vad_result is None:
+            if not self._config.vad or self._vad_service is None:
+                return _split_windows(audio)
+            vad_result = self._vad_service.analyze(
+                audio, {"path": "<in-memory>", "audio_samples": len(audio)}
+            )
+        regions = vad_result.regions(
+            threshold=self._config.vad_threshold,
+            min_silence_s=self._config.vad_min_silence_s,
+            min_speech_s=self._config.vad_min_speech_s,
+            padding_s=self._config.vad_padding_s,
+        )
         max_window = int(_MAX_WINDOW_SECONDS * _SAMPLE_RATE)
         packed = pack_regions_into_windows(
             regions,
@@ -769,9 +790,16 @@ class CohereTranscriber:
         self,
         config: CohereConfig | None = None,
         runner: TokenRunner | None = None,
+        vad_service: VadService | None = None,
+        vad_decisions: dict[tuple[str, int], bool] | None = None,
     ) -> None:
         self._config = config or CohereConfig()
         self._runner = runner  # lazy: model load is expensive
+        self._vad_service = vad_service
+        # Per-source silence-skip decisions from the VAD layer's auto
+        # policy, keyed by (path, stream_index). Sources without an
+        # entry fall back to the config-wide ``vad`` flag.
+        self._vad_decisions = vad_decisions or {}
 
     def transcribe(
         self, audio: AudioInput | str, source_id: str = "source_1"
@@ -806,14 +834,24 @@ class CohereTranscriber:
         if phase_callback is not None:
             phase_callback(spec.path, "文字起こし")
         if self._runner is None:
-            self._runner = _OnnxRunner(self._config)
+            self._runner = _OnnxRunner(self._config, vad_service=self._vad_service)
         progress: WindowProgress | None = None
         if progress_callback is not None:
 
             def progress(processed: float, total: float) -> None:
                 progress_callback(spec.path, processed, total)
 
-        tokens = self._runner(prepared_path, progress)
+        if isinstance(self._runner, _OnnxRunner):
+            tokens = self._runner(
+                prepared_path,
+                progress,
+                vad_enabled=self._vad_decisions.get(
+                    (spec.path, spec.stream_index), self._config.vad
+                ),
+                vad_identity=audio_identity(spec.path, spec.stream_index),
+            )
+        else:
+            tokens = self._runner(prepared_path, progress)
         segments = tokens_to_segments(tokens, source_id=source_id)
         duration = _media_duration(prepared_path)
         if duration is None:
