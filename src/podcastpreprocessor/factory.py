@@ -3,6 +3,7 @@
 from .cohere import CohereConfig, CohereTranscriber
 from .sensevoice import SenseVoiceTranscriber
 from .transcriber import FasterWhisperTranscriber, Transcriber
+from .vad import VadService
 
 
 def build_transcriber(
@@ -39,6 +40,8 @@ def build_transcriber(
     cohere_vad_model: str | None = None,
     cohere_vad_threshold: float = 0.5,
     cohere_vad_padding_s: float = 0.3,
+    vad_service: VadService | None = None,
+    vad_decisions: dict[tuple[str, int], bool] | None = None,
 ) -> Transcriber:
     if backend == "faster-whisper":
         return FasterWhisperTranscriber(model, device, compute_type, cpu_threads)
@@ -76,6 +79,8 @@ def build_transcriber(
                 vad_model=cohere_vad_model,
                 vad_threshold=cohere_vad_threshold,
                 vad_padding_s=cohere_vad_padding_s,
-            )
+            ),
+            vad_service=vad_service,
+            vad_decisions=vad_decisions,
         )
     raise ValueError(f"unsupported transcription backend: {backend}")

@@ -4,10 +4,10 @@ import argparse
 import sys
 from pathlib import Path
 
-from .audio_io import list_audio_streams
+from .audio_io import list_audio_streams, prepare_audio
 from .factory import build_transcriber
 from .filler_detector import FillerRegion, detect_filler_candidates
-from .model_manager import cohere_model_identity
+from .model_manager import VadModelManager, cohere_model_identity
 from .models import (
     AudioInput,
     AudioSource,
@@ -19,6 +19,15 @@ from .pipeline import process_sources
 from .progress import ProgressReporter
 from .transcriber import Transcriber
 from .transcript_cache import default_cache_dir, transcribe_sources_cached
+from .vad import (
+    VAD_POLICY_VERSION,
+    SileroVadProvider,
+    VadDecision,
+    VadService,
+    audio_identity,
+    decide_silence_skip,
+    resolve_vad_mode,
+)
 
 
 def expand_audio_inputs(
@@ -114,6 +123,26 @@ def build_parser() -> argparse.ArgumentParser:
         "--sequence-name",
         default="Podcast_Timeline",
         help="OTIO内のシーケンス名（既定: Podcast_Timeline）",
+    )
+    common.add_argument(
+        "--vad",
+        choices=("auto", "on", "off"),
+        default="auto",
+        help="VAD（発話区間検出）による無音スキップ。"
+        "autoは素材の発話比率から音源ごとに判断し、"
+        "無音が多い音声だけ有効化します（既定: auto）。"
+        "現在接続されているのはCohereバックエンドです",
+    )
+    common.add_argument(
+        "--no-vad",
+        action="store_const",
+        const="off",
+        dest="vad",
+        help="--vad off の別名",
+    )
+    common.add_argument(
+        "--vad-model",
+        help="ローカルのSilero VAD ONNXモデル（省略時はキャッシュへダウンロード）",
     )
     common.add_argument(
         "--acoustic-fillers",
@@ -277,9 +306,10 @@ def build_parser() -> argparse.ArgumentParser:
     cohere.add_argument(
         "--cohere-vad",
         action=argparse.BooleanOptionalAction,
-        default=False,
-        help="Silero VADで発話区間だけを推論し、長い無音区間をモデルへ渡さない"
-        "（無音が多い音声で高速化します。無効化は --no-cohere-vad）",
+        default=None,
+        help="Cohereの無音スキップを明示的に有効化する"
+        "（--vad より優先されます。無効化は --no-cohere-vad。"
+        "省略時は --vad の判断に従います）",
     )
     cohere.add_argument(
         "--cohere-vad-model",
@@ -313,6 +343,105 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _resolve_cohere_vad(
+    args: argparse.Namespace,
+    inputs: list[AudioInput],
+    cache_dir: Path | None,
+) -> tuple[VadService | None, dict[tuple[str, int], VadDecision], str]:
+    """Resolve the VAD mode and per-source silence-skip decisions.
+
+    An explicit ``--cohere-vad`` / ``--no-cohere-vad`` wins over the
+    global ``--vad`` mode. In auto mode each source is analyzed once
+    through the shared VAD layer and the decision follows the
+    predicted input reduction. If the model cannot be obtained in
+    auto mode (for example ``--offline`` with an empty cache), the
+    run continues without silence skipping; an explicit ``on``
+    raises instead.
+    """
+    mode = resolve_vad_mode(args.vad, args.cohere_vad)
+    if mode == "off":
+        return None, {}, mode
+    try:
+        model_path = VadModelManager().resolve(
+            args.vad_model or args.cohere_vad_model, offline=args.offline
+        )
+    except RuntimeError:
+        if mode == "on":
+            raise
+        sys.stderr.write("VAD model unavailable; continuing without silence skipping\n")
+        return None, {}, "off"
+    service = VadService(
+        SileroVadProvider(str(model_path)),
+        cache_dir=(cache_dir / "vad") if cache_dir is not None else None,
+    )
+    decisions: dict[tuple[str, int], VadDecision] = {}
+    for spec in inputs:
+        prepared = prepare_audio(spec.path, stream_index=spec.stream_index)
+        import soundfile
+
+        audio, _sample_rate = soundfile.read(prepared, dtype="float32")
+        result = service.analyze(audio, audio_identity(spec.path, spec.stream_index))
+        if mode == "on":
+            decision = VadDecision(
+                enabled=True,
+                speech_ratio=result.speech_ratio(threshold=args.cohere_vad_threshold),
+                predicted_ratio=1.0,
+                saved_s=0.0,
+            )
+        else:
+            decision = decide_silence_skip(
+                result,
+                threshold=args.cohere_vad_threshold,
+                padding_s=args.cohere_vad_padding_s,
+            )
+        decisions[(spec.path, spec.stream_index)] = decision
+        sys.stderr.write(
+            f"VAD {mode}: {Path(spec.path).name}"
+            f" speech {decision.speech_ratio:.1%},"
+            f" predicted input {decision.predicted_ratio:.1%}"
+            f" -> silence skip {'on' if decision.enabled else 'off'}"
+            f" (policy v{decision.policy_version})\n"
+        )
+    return service, decisions, mode
+
+
+def _settings_for_input(
+    spec: AudioInput,
+    *,
+    args: argparse.Namespace,
+    settings: dict[str, object],
+    vad_service: VadService | None,
+    vad_decisions: dict[tuple[str, int], VadDecision],
+    vad_mode: str,
+) -> dict[str, object]:
+    """Transcript cache settings for one source.
+
+    A resolved VAD decision that enables silence skipping adds the
+    VAD keys; a disabled decision adds nothing, so cache keys from
+    before the VAD layer stay valid. An explicit ``--cohere-vad``
+    keeps the historical key shape, while auto decisions also carry
+    the policy version that produced them.
+    """
+    per_source = dict(settings)
+    if args.backend != "cohere":
+        return per_source
+    decision = vad_decisions.get((spec.path, spec.stream_index))
+    if decision is None or not decision.enabled:
+        return per_source
+    per_source["cohere_vad"] = True
+    if args.cohere_vad:
+        per_source["cohere_vad_model"] = args.cohere_vad_model
+    else:
+        per_source["cohere_vad_model"] = (
+            vad_service.provider_id if vad_service is not None else None
+        )
+        if vad_mode == "auto":
+            per_source["vad_policy"] = VAD_POLICY_VERSION
+    per_source["cohere_vad_threshold"] = args.cohere_vad_threshold
+    per_source["cohere_vad_padding_s"] = args.cohere_vad_padding_s
+    return per_source
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -341,22 +470,27 @@ def main(argv: list[str] | None = None) -> int:
             "sensevoice_vad_min_speech_s": args.sensevoice_vad_min_speech_s,
             "sensevoice_vad_max_speech_s": args.sensevoice_vad_max_speech_s,
         }
+        cache_dir = None
+        if not args.no_cache:
+            cache_dir = Path(args.cache_dir) if args.cache_dir else default_cache_dir()
+        vad_service: VadService | None = None
+        vad_decisions: dict[tuple[str, int], VadDecision] = {}
+        vad_mode = "off"
         if args.backend == "cohere":
             # Only for this backend, so existing cache keys stay valid.
             settings["cohere_impl"] = "onnx-nano-int8"
             settings["cohere_model"] = cohere_model_identity(args.cohere_model_dir)
             settings["cohere_mode"] = args.cohere_mode
-            # VAD changes which audio reaches the model, so transcripts
-            # from another VAD setting must not be reused. Only added
-            # when enabled, so existing cache keys stay valid.
-            if args.cohere_vad:
-                settings["cohere_vad"] = True
-                settings["cohere_vad_model"] = args.cohere_vad_model
-                settings["cohere_vad_threshold"] = args.cohere_vad_threshold
-                settings["cohere_vad_padding_s"] = args.cohere_vad_padding_s
-        cache_dir = None
-        if not args.no_cache:
-            cache_dir = Path(args.cache_dir) if args.cache_dir else default_cache_dir()
+            vad_service, vad_decisions, vad_mode = _resolve_cohere_vad(
+                args, inputs, cache_dir
+            )
+        elif args.vad == "on":
+            # The layer currently feeds only the Cohere backend;
+            # SenseVoice keeps its own --sensevoice-vad for now.
+            sys.stderr.write(
+                "--vad on currently affects only the cohere backend; "
+                "use --sensevoice-vad for SenseVoice\n"
+            )
 
         def _build() -> Transcriber:
             return build_transcriber(
@@ -391,10 +525,14 @@ def main(argv: list[str] | None = None) -> int:
                 cohere_model_dir=args.cohere_model_dir,
                 cohere_mode=args.cohere_mode,
                 cohere_offline=args.offline,
-                cohere_vad=args.cohere_vad,
-                cohere_vad_model=args.cohere_vad_model,
+                cohere_vad=vad_mode == "on",
+                cohere_vad_model=args.vad_model or args.cohere_vad_model,
                 cohere_vad_threshold=args.cohere_vad_threshold,
                 cohere_vad_padding_s=args.cohere_vad_padding_s,
+                vad_service=vad_service,
+                vad_decisions={
+                    key: decision.enabled for key, decision in vad_decisions.items()
+                },
             )
 
         def _on_cache_hit(audio_path: str) -> None:
@@ -408,6 +546,14 @@ def main(argv: list[str] | None = None) -> int:
             progress_callback=progress,
             phase_callback=progress.phase,
             on_cache_hit=_on_cache_hit,
+            settings_for_input=lambda spec: _settings_for_input(
+                spec,
+                args=args,
+                settings=settings,
+                vad_service=vad_service,
+                vad_decisions=vad_decisions,
+                vad_mode=vad_mode,
+            ),
         )
     except RuntimeError as error:
         parser.error(str(error))

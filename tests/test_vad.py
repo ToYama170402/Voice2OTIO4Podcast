@@ -1,10 +1,17 @@
 """Silero VAD post-processing tests (pure logic, no model file)."""
 
+from pathlib import Path
+
+import numpy as np
 import pytest
 
 from podcastpreprocessor.vad import (
+    VadResult,
+    VadService,
+    decide_silence_skip,
     pack_regions_into_windows,
     probabilities_to_regions,
+    resolve_vad_mode,
 )
 
 WINDOW = 512  # samples per probability at 16 kHz (32 ms)
@@ -117,7 +124,7 @@ def test_pack_skips_empty_regions_and_validates() -> None:
 def test_silero_detector_runs_windows_and_keeps_state() -> None:
     import numpy as np
 
-    from podcastpreprocessor.vad import SileroVadDetector
+    from podcastpreprocessor.vad import SileroVadDetector, SileroVadProvider
 
     class FakeSession:
         def __init__(self) -> None:
@@ -130,8 +137,11 @@ def test_silero_detector_runs_windows_and_keeps_state() -> None:
             probability = np.array([[0.9 if loud else 0.0]], dtype=np.float32)
             return [probability, inputs["h"], inputs["c"]]
 
+    provider = object.__new__(SileroVadProvider)
+    provider._session = FakeSession()  # type: ignore[attr-defined]
+    provider.provider_id = "fake:session"
     detector = object.__new__(SileroVadDetector)
-    detector._session = FakeSession()  # type: ignore[attr-defined]
+    detector._provider = provider  # type: ignore[attr-defined]
     detector._threshold = 0.5  # type: ignore[attr-defined]
     detector._min_silence_s = 0.1  # type: ignore[attr-defined]
     detector._min_speech_s = 0.1  # type: ignore[attr-defined]
@@ -142,3 +152,160 @@ def test_silero_detector_runs_windows_and_keeps_state() -> None:
     assert detector(audio) == [(WINDOW * 10, WINDOW * 30)]
     # A trailing partial window is zero-padded, not dropped.
     assert len(detector.speech_probabilities(audio[: WINDOW + 100])) == 2
+
+
+# --- VAD layer: VadResult, VadService cache, auto decision ---
+
+
+def _result(probabilities: list[float]) -> VadResult:
+    return VadResult(
+        probabilities=np.asarray(probabilities, dtype=np.float32),
+        audio_samples=len(probabilities) * WINDOW,
+        provider_id="fake:test",
+    )
+
+
+def test_vad_result_regions_speech_ratio_and_probability_at() -> None:
+    result = _result([0.0] * 10 + [0.9] * 20 + [0.0] * 20)
+    assert result.regions(padding_s=0.0) == [(10 * WINDOW, 30 * WINDOW)]
+    assert result.speech_ratio() == pytest.approx(20 / 50)
+    assert result.probability_at(15 * WINDOW / 16000) == pytest.approx(0.9)
+    assert result.probability_at(9999.0) == pytest.approx(0.0)
+    assert result.duration_s == pytest.approx(50 * WINDOW / 16000)
+
+
+def test_vad_result_silence_regions_are_gaps_between_speech() -> None:
+    result = _result([0.0] * 50 + [0.9] * 20 + [0.0] * 50)
+    assert result.silence_regions(min_silence_s=0.3) == [
+        (0, 50 * WINDOW),
+        (70 * WINDOW, 120 * WINDOW),
+    ]
+    # Short gaps below the minimum are not reported.
+    assert result.silence_regions(min_silence_s=3.0) == []
+
+
+def test_vad_result_probabilities_are_read_only() -> None:
+    result = _result([0.5, 0.5])
+    with pytest.raises(ValueError, match="read-only"):
+        result.probabilities[0] = 0.1
+
+
+class _CountingProvider:
+    provider_id = "fake:counting"
+    window_samples = WINDOW
+    sample_rate = 16000
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def probabilities(self, audio: np.ndarray) -> np.ndarray:
+        self.calls += 1
+        windows = -(-len(audio) // WINDOW)
+        return np.full(windows, 0.9, dtype=np.float32)
+
+
+def test_vad_service_memoizes_and_caches_on_disk(tmp_path: Path) -> None:
+    provider = _CountingProvider()
+    service = VadService(provider, cache_dir=tmp_path / "vad")
+    audio = np.zeros(WINDOW * 10, dtype=np.float32)
+    identity = {"path": "a.wav", "size": 1, "mtime_ns": 2, "stream_index": 0}
+    first = service.analyze(audio, identity)
+    second = service.analyze(audio, identity)
+    assert first is second
+    assert provider.calls == 1
+    # A fresh service reuses the disk cache without running the provider.
+    provider2 = _CountingProvider()
+    service2 = VadService(provider2, cache_dir=tmp_path / "vad")
+    loaded = service2.analyze(audio, identity)
+    assert provider2.calls == 0
+    assert np.allclose(loaded.probabilities, first.probabilities)
+    assert loaded.provider_id == "fake:counting"
+
+
+def test_vad_service_cache_key_ignores_threshold_but_not_identity(
+    tmp_path: Path,
+) -> None:
+    provider = _CountingProvider()
+    service = VadService(provider, cache_dir=tmp_path)
+    audio = np.zeros(WINDOW * 4, dtype=np.float32)
+    base = {"path": "a.wav", "size": 1, "mtime_ns": 2, "stream_index": 0}
+    service.analyze(audio, base)
+    # Different stream of the same file is a different source.
+    service.analyze(audio, {**base, "stream_index": 1})
+    assert provider.calls == 2
+
+
+def test_vad_service_corrupt_cache_is_a_miss(tmp_path: Path) -> None:
+    provider = _CountingProvider()
+    service = VadService(provider, cache_dir=tmp_path)
+    audio = np.zeros(WINDOW * 4, dtype=np.float32)
+    identity = {"path": "a.wav", "size": 1, "mtime_ns": 2, "stream_index": 0}
+    service.analyze(audio, identity)
+    for entry in tmp_path.glob("*.npz"):
+        entry.write_bytes(b"not a zip")
+    fresh = VadService(provider, cache_dir=tmp_path)
+    result = fresh.analyze(audio, identity)
+    assert provider.calls == 2
+    assert len(result.probabilities) == 4
+
+
+def test_vad_service_without_cache_dir_still_memoizes() -> None:
+    provider = _CountingProvider()
+    service = VadService(provider)
+    audio = np.zeros(WINDOW * 2, dtype=np.float32)
+    identity = {"path": "a.wav"}
+    service.analyze(audio, identity)
+    service.analyze(audio, identity)
+    assert provider.calls == 1
+
+
+def test_decide_silence_skip_dense_speech_stays_off() -> None:
+    # Speech everywhere: predicted input is the whole audio.
+    decision = decide_silence_skip(_result([0.9] * 1000))
+    assert not decision.enabled
+    assert decision.predicted_ratio == pytest.approx(1.0)
+    assert decision.speech_ratio == pytest.approx(1.0)
+
+
+def test_decide_silence_skip_half_silence_turns_on() -> None:
+    # 10 s speech, 20 s silence, 10 s speech (windows of 32 ms).
+    windows_per_s = 16000 // WINDOW
+    probabilities = (
+        [0.9] * (10 * windows_per_s)
+        + [0.0] * (20 * windows_per_s)
+        + [0.9] * (10 * windows_per_s)
+    )
+    decision = decide_silence_skip(_result(probabilities), padding_s=0.0)
+    assert decision.enabled
+    assert decision.predicted_ratio == pytest.approx(0.5, abs=0.02)
+    assert decision.saved_s == pytest.approx(20.0, abs=1.0)
+
+
+def test_decide_silence_skip_absolute_saving_turns_on() -> None:
+    # Ratio above the threshold but a very long recording: the
+    # absolute saving alone enables skipping.
+    windows_per_s = 16000 // WINDOW
+    probabilities = [0.9] * (900 * windows_per_s) + [0.0] * (100 * windows_per_s)
+    # One trailing silence longer than the gap limit is skipped;
+    # predicted ratio is 90% but 100 s saved is below the default
+    # 600 s, so use a smaller absolute threshold to exercise the OR.
+    decision = decide_silence_skip(
+        _result(probabilities), padding_s=0.0, min_saved_s=50.0
+    )
+    assert decision.predicted_ratio > 0.85
+    assert decision.enabled
+
+
+def test_decide_silence_skip_empty_audio() -> None:
+    decision = decide_silence_skip(_result([]))
+    assert not decision.enabled
+    assert decision.saved_s == 0.0
+
+
+def test_resolve_vad_mode_backend_explicit_wins() -> None:
+    assert resolve_vad_mode("auto", None) == "auto"
+    assert resolve_vad_mode("off", True) == "on"
+    assert resolve_vad_mode("on", False) == "off"
+    assert resolve_vad_mode("auto", False) == "off"
+    with pytest.raises(ValueError, match="unknown VAD mode"):
+        resolve_vad_mode("sometimes", None)

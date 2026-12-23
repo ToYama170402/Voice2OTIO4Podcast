@@ -51,11 +51,17 @@ uv run podcast-preprocessor speaker_a.wav podcast.otio --backend cohere
 
 既定のverbatimモードでは「えっと」「あの」などのフィラーや言い直しが文字起こしに残り、トークン単位の時刻も付くため、フィラーを独立スライスとして切りやすくなります。フィラーを落としたい場合は `--cohere-mode clean` を指定します。モデルはNano（450M）のONNX版（int8、約626MB）で、初回実行時にキャッシュへダウンロードされ、SHA256で検証されます。推論はONNX RuntimeでCPU実行されます。SenseVoiceより重いため、長時間の音声では時間がかかります。手元のモデルディレクトリを使う場合は `--cohere-model-dir` で指定できます。
 
-無音区間が長い素材（話者ごとのトラックで相手が話している間など）では、`--cohere-vad` を付けるとSilero VADが発話区間だけを推論し、長い無音をモデルへ渡しません。時刻は元の音声のまま保たれます。VADモデル（約0.6MB）は初回実行時にキャッシュへダウンロードされ、SHA256で検証されます。感度は `--cohere-vad-threshold`、発話区間の前後の余白は `--cohere-vad-padding-s` で調整できます。
+無音区間が長い素材（話者ごとのトラックで相手が話している間など）では、長い無音をモデルへ渡さない無音スキップが効きます。既定の `--vad auto` では、Silero VADの発話確率を音源（トラック）ごとに1回計算し、推論に渡る音声がどれだけ減るかの予測から、音源ごとに有効・無効を判断します。発話の密な素材では無効のまま、無音が多い素材では自動で有効になります。判断結果は標準エラーへ表示されます。時刻は元の音声のまま保たれます。
 
 ```bash
-uv run podcast-preprocessor speaker_a.wav podcast.otio --backend cohere --cohere-vad
+# 既定（auto）: 無音が多い素材だけ自動でスキップ
+uv run podcast-preprocessor speaker_a.wav podcast.otio --backend cohere
+# 常にスキップする / しない
+uv run podcast-preprocessor speaker_a.wav podcast.otio --backend cohere --vad on
+uv run podcast-preprocessor speaker_a.wav podcast.otio --backend cohere --no-vad
 ```
+
+`--cohere-vad` / `--no-cohere-vad` はCohereだけへの明示指定で、`--vad` より優先されます。VADモデル（約0.6MB）は初回実行時にキャッシュへダウンロードされ、SHA256で検証されます。発話確率は文字起こしキャッシュ配下の `vad/` に保存され、再実行時は再計算しません。`--offline` でモデルがキャッシュにない場合、autoでは無音スキップなしで続行し、明示有効（`--vad on` / `--cohere-vad`）ではエラーになります。感度は `--cohere-vad-threshold`、発話区間の前後の余白は `--cohere-vad-padding-s` で調整できます。
 
 ### 長時間の音声・途中で止まっても大丈夫なようにする
 
